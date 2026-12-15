@@ -4,9 +4,9 @@ import (
 	"os"
 	"runtime"
 
+	"github.com/kva3umoda/gollama"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/kva3umoda/gollama"
 )
 
 // Model Lifecycle Tests
@@ -270,7 +270,10 @@ var _ = Describe("LoadModel", func() {
 			Expect(model).NotTo(BeNil())
 			defer model.Close()
 
-			ctx, err := model.NewContext(llama.WithContext(2048))
+			ctx, err := model.NewContext(
+				llama.WithContext(2048),
+				llama.WithEmbeddings(),
+			)
 			Expect(err).NotTo(HaveOccurred())
 			defer ctx.Close()
 
@@ -293,7 +296,10 @@ var _ = Describe("LoadModel", func() {
 			Expect(model).NotTo(BeNil())
 			defer model.Close()
 
-			ctx, err := model.NewContext(llama.WithContext(2048))
+			ctx, err := model.NewContext(
+				llama.WithContext(2048),
+				llama.WithEmbeddings(),
+			)
 			Expect(err).NotTo(HaveOccurred())
 			defer ctx.Close()
 

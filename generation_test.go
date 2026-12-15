@@ -4,9 +4,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kva3umoda/gollama"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/kva3umoda/gollama"
 )
 
 // Generation Core Test Suite
@@ -780,9 +780,12 @@ var _ = Describe("Generation Edge Cases", func() {
 		})
 
 		It("should prioritise stop words over max_tokens", Label("integration"), func() {
+			// Fixed seed: with a random one the 0.6B model may not complete the
+			// phrase and never emits the stop word within max_tokens
 			response, err := ctx.Generate("The quick brown fox jumps",
 				llama.WithMaxTokens(100),
 				llama.WithStopWords("over"),
+				llama.WithSeed(42),
 			)
 			Expect(err).NotTo(HaveOccurred())
 			// Completing the famous phrase makes "over" highly likely

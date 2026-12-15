@@ -560,6 +560,10 @@ func (c *Context) generateWithConfig(prompt string, config generateConfig, callb
 		return "", fmt.Errorf("context is closed")
 	}
 
+	if c.model.isClosed() {
+		return "", fmt.Errorf("model is closed")
+	}
+
 	// Convert prompt to C string
 	cPrompt := C.CString(prompt)
 	defer C.free(unsafe.Pointer(cPrompt))
@@ -664,6 +668,10 @@ func (c *Context) generateWithTokensAndConfig(tokens []int32, config generateCon
 
 	if c.closed {
 		return "", fmt.Errorf("context is closed")
+	}
+
+	if c.model.isClosed() {
+		return "", fmt.Errorf("model is closed")
 	}
 
 	if len(tokens) == 0 {

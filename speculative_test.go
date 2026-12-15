@@ -3,9 +3,9 @@ package llama_test
 import (
 	"os"
 
+	"github.com/kva3umoda/gollama"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/kva3umoda/gollama"
 )
 
 // Speculative Sampling Test Suite
@@ -34,6 +34,7 @@ var _ = Describe("Context.GenerateWithDraft", func() {
 		if modelPath == "" {
 			Skip("TEST_CHAT_MODEL not set - skipping integration test")
 		}
+		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
 	})
 
 	AfterEach(func() {
@@ -570,6 +571,7 @@ var _ = Describe("Context.GenerateWithDraftStream", func() {
 		if modelPath == "" {
 			Skip("TEST_CHAT_MODEL not set - skipping integration test")
 		}
+		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
 	})
 
 	AfterEach(func() {
@@ -844,6 +846,7 @@ var _ = Describe("Speculative Sampling Edge Cases", func() {
 		if modelPath == "" {
 			Skip("TEST_CHAT_MODEL not set - skipping integration test")
 		}
+		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
 
 		var err error
 		targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))

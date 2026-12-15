@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -73,8 +74,16 @@ type Model struct {
 	modelPtr           unsafe.Pointer // llama_wrapper_model_t* (weights only)
 	mu                 sync.RWMutex
 	closed             bool
+	closedFlag         atomic.Bool    // lock-free mirror of closed, read by contexts holding their own lock
 	chatTemplates      unsafe.Pointer // cached common_chat_templates*
 	ProgressCallbackID uintptr        // Internal ID for progress callback cleanup (for testing)
+}
+
+// isClosed reports whether Close has been called. It is safe to call from
+// Context methods that already hold the context lock (no locking here, so
+// there is no lock-order inversion between model and context mutexes).
+func (m *Model) isClosed() bool {
+	return m.closedFlag.Load()
 }
 
 // Config types are defined in types.go
@@ -324,6 +333,10 @@ func (m *Model) Close() error {
 	if m.closed {
 		return nil
 	}
+
+	// Mark closed before freeing native resources so contexts observing the
+	// flag never enter cgo with a dangling model pointer
+	m.closedFlag.Store(true)
 
 	// Remove finaliser FIRST to prevent race with GC
 	runtime.SetFinalizer(m, nil)

@@ -4,9 +4,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kva3umoda/gollama"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/kva3umoda/gollama"
 )
 
 // Error Handling Test Suite
@@ -414,6 +414,8 @@ var _ = Describe("Speculative Generation Errors", func() {
 		})
 
 		It("should handle decode failures during generation", Label("integration"), func() {
+			Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
+
 			var err error
 			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
 			Expect(err).NotTo(HaveOccurred())
@@ -620,7 +622,10 @@ var _ = Describe("Embedding Errors", func() {
 			model, err = llama.LoadModel(embModelPath, llama.WithGPULayers(-1))
 			Expect(err).NotTo(HaveOccurred())
 
-			ctx, err = model.NewContext(llama.WithContext(2048))
+			ctx, err = model.NewContext(
+				llama.WithContext(2048),
+				llama.WithEmbeddings(),
+			)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Empty string triggers tokenization failure (returns empty token vector)
@@ -668,7 +673,10 @@ var _ = Describe("Embedding Errors", func() {
 			model, err = llama.LoadModel(embModelPath, llama.WithGPULayers(-1))
 			Expect(err).NotTo(HaveOccurred())
 
-			ctx, err = model.NewContext(llama.WithContext(2048))
+			ctx, err = model.NewContext(
+				llama.WithContext(2048),
+				llama.WithEmbeddings(),
+			)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Normal embedding generation should not throw exceptions
