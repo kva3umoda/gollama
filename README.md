@@ -29,38 +29,57 @@ PyTorch and/or vLLM.
 
 ```bash
 # Clone
-git clone https://github.com/godeps/gollama
+git clone https://github.com/kva3umoda/gollama
 cd gollama
+
+# Build the native libraries (requires cmake and a C/C++ toolchain).
+# For a CUDA build see "Prebuilt libraries" below.
+make libbinding.a
 
 # Download a test model
 wget https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
 
 # Run an example (Linux). On macOS use DYLD_LIBRARY_PATH instead.
-export LD_LIBRARY_PATH=$PWD/prebuilt/$(go env GOOS)_$(go env GOARCH)
+export LD_LIBRARY_PATH=$PWD
 go run ./examples/simple -m Qwen3-0.6B-Q8_0.gguf -p "Hello world" -n 50
 ```
 
 ## Prebuilt libraries
 
-CPU-only prebuilt libraries are stored under `prebuilt/<os>_<arch>` for:
+Binary artifacts are published as [GitHub Release](https://github.com/kva3umoda/gollama/releases)
+assets (they are not committed to git). Each archive contains `libbinding.a`,
+`libcommon.a` and the shared llama.cpp libraries (`libllama.so*`, `libggml*.so*`)
+for linux/amd64:
 
-- linux/amd64
-- linux/arm64
-- darwin/amd64
-- darwin/arm64
-- windows/amd64
+- `gollama-<tag>-linux_amd64-cpu.tar.gz` — CPU build (OpenMP)
+- `gollama-<tag>-linux_amd64-cuda_sm86.tar.gz` — CUDA build for Ampere sm_86
+  (RTX 30xx) plus `libggml-cuda.so`; requires an NVIDIA driver with CUDA 13 runtime
 
-The Go build links against these directories by default. If you move the binaries:
-
-- **Linux**: set `LD_LIBRARY_PATH` or keep the libs next to the built binary.
-- **macOS**: keep the `.dylib` files next to the binary (rpath uses `@loader_path`).
-- **Windows**: copy the `.dll` files next to your `.exe` or add the folder to `PATH`.
-
-To (re)build and stage the current platform's artifacts into `prebuilt/`, run:
+To link a consumer project against them, extract into `prebuilt/linux_amd64/`
+and point the toolchain at it:
 
 ```bash
-./scripts/build-prebuilt.sh
+mkdir -p prebuilt/linux_amd64
+tar xzf gollama-<tag>-linux_amd64-cuda_sm86.tar.gz -C prebuilt/linux_amd64
+
+export LIBRARY_PATH=$PWD/prebuilt/linux_amd64      # link time
+export LD_LIBRARY_PATH=$PWD/prebuilt/linux_amd64   # runtime (needed for go run)
+go build ./...
 ```
+
+The cgo flags embed `-L${SRCDIR}/prebuilt/<os>_<arch>` and rpath
+`$ORIGIN/prebuilt/<os>_<arch>`, so a compiled binary finds the shared libraries
+automatically when they sit in `prebuilt/linux_amd64/` next to the executable.
+
+To build and stage the artifacts for the current platform yourself:
+
+```bash
+./scripts/build-prebuilt.sh                                   # CPU
+BUILD_TYPE=cublas CUDA_ARCHITECTURES=86 ./scripts/build-prebuilt.sh   # CUDA sm_86
+```
+
+Other platforms (darwin, windows, other CUDA architectures) are not published;
+build them from source with `make libbinding.a` (`BUILD_TYPE=cublas|metal|...`).
 
 ## Basic usage
 
