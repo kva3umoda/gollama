@@ -211,8 +211,8 @@ llama.cpp/ggml-alloc.o: llama.cpp/ggml.o
 	cd build && cp -rf ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o ../llama.cpp/ggml-alloc.o
 
 llama.cpp/vendor/nlohmann/json.hpp: llama.cpp/third_party/nlohmann/json.hpp llama.cpp/third_party/nlohmann/json_fwd.hpp
-	mkdir -p llama.cpp/vendor/nlohmann
-	cp -f llama.cpp/third_party/nlohmann/json.hpp llama.cpp/third_party/nlohmann/json_fwd.hpp llama.cpp/vendor/nlohmann/
+	mkdir -p llama.cpp/vendor
+	cp -a llama.cpp/third_party/. llama.cpp/vendor/
 
 llama.cpp/ggml.o: llama.cpp/vendor/nlohmann/json.hpp
 	mkdir -p build
@@ -248,7 +248,7 @@ wrapper.o:
 # All Go bindings are now handled through wrapper.cpp
 
 libbinding.a: llama.cpp/ggml.o wrapper.o $(EXTRA_TARGETS)
-	cd build && cmake --build . --target common
+	cd build && cmake --build . --target llama-common llama-common-base
 	ar crs libbinding.a wrapper.o $(EXTRA_TARGETS)
 ifeq ($(UNAME_S),Darwin)
 	cp -a build/bin/libllama.dylib* .
@@ -265,7 +265,7 @@ else
 	cp -a build/bin/libggml-base.so* .
 	cp -a build/bin/libggml-cpu.so* .
 endif
-	cp build/common/libcommon.a .
+	cd build && find common/CMakeFiles -name '*.o' -print0 | xargs -0 ar crs ../libcommon.a
 ifeq ($(BUILD_TYPE),cublas)
 	cp build/bin/libggml-cuda.so .
 endif

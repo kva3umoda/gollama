@@ -3,6 +3,7 @@
 /build
 /ggml-metal.metal
 prepare
+llama.cpp/vendor/
 
 # static libraries
 libbinding*.a

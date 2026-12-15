@@ -16,11 +16,21 @@ fi
 
 REF="$1"
 
-git subtree pull --prefix=llama.cpp https://github.com/ggerganov/llama.cpp "$REF" --squash
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-mkdir -p llama.cpp/third_party/nlohmann
-cp -f llama.cpp/vendor/nlohmann/json.hpp llama.cpp/vendor/nlohmann/json_fwd.hpp llama.cpp/third_party/nlohmann/
+git clone --depth 1 --branch "$REF" https://github.com/ggml-org/llama.cpp.git "$TMP_DIR/llama.cpp"
+rm -rf "$TMP_DIR/llama.cpp/.git"
 
-git add llama.cpp/third_party/nlohmann
+# module zip исключает вложенные vendor-файлы (x/mod/zip isVendoredPackage),
+# поэтому vendor хранится как third_party; Makefile воссоздаёт vendor/ при сборке
+mv "$TMP_DIR/llama.cpp/vendor" "$TMP_DIR/llama.cpp/third_party"
 
-echo "Updated llama.cpp subtree to ${REF}"
+# Go 1.27+ рекурсивно сканирует -L каталоги (cmd/go scanLinkerSearchDir)
+# и отвергает любой *.spec — RPM-спеки апстрима ломают cgo-сборку
+find "$TMP_DIR/llama.cpp" -name '*.spec' -delete
+
+rm -rf llama.cpp
+mv "$TMP_DIR/llama.cpp" llama.cpp
+
+echo "Updated llama.cpp subtree to ${REF} (vendor -> third_party, *.spec removed)"

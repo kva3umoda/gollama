@@ -10,8 +10,8 @@ if [[ ! -f "llama.cpp/CMakeLists.txt" ]]; then
 fi
 
 if [[ -f "llama.cpp/third_party/nlohmann/json.hpp" ]]; then
-  mkdir -p llama.cpp/vendor/nlohmann
-  cp -f llama.cpp/third_party/nlohmann/json.hpp llama.cpp/third_party/nlohmann/json_fwd.hpp llama.cpp/vendor/nlohmann/
+  mkdir -p llama.cpp/vendor
+  cp -a llama.cpp/third_party/. llama.cpp/vendor/
 fi
 
 GOOS="$(go env GOOS)"
