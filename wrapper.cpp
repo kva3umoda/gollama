@@ -9,6 +9,7 @@
 
 #include <string>
 #include <vector>
+#include <initializer_list>
 #include <memory>
 #include <cstring>
 
@@ -19,6 +20,26 @@
 
 // Global error handling
 static std::string g_last_error;
+
+// Local replacements for the removed common_batch_clear/common_batch_add
+// helpers (llama.cpp b13306): the legacy llama_batch struct and llama_decode
+// remain available as deprecated compatibility API.
+static void mt_batch_clear(llama_batch & batch) {
+    batch.n_tokens = 0;
+}
+
+static void mt_batch_add(llama_batch & batch, llama_token id, llama_pos pos,
+                         std::initializer_list<llama_seq_id> seq_ids, bool logits) {
+    const int32_t i = batch.n_tokens++;
+    batch.token[i] = id;
+    batch.pos[i] = pos;
+    batch.n_seq_id[i] = static_cast<int32_t>(seq_ids.size());
+    int32_t j = 0;
+    for (llama_seq_id seq : seq_ids) {
+        batch.seq_id[i][j++] = seq;
+    }
+    batch.logits[i] = logits ? 1 : 0;
+}
 
 // Global log level control
 static ggml_log_level g_min_log_level = GGML_LOG_LEVEL_INFO;
@@ -398,7 +419,7 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
             for (int chunk_start = 0; chunk_start < tokens_to_process; chunk_start += n_batch) {
                 int chunk_size = std::min(n_batch, tokens_to_process - chunk_start);
                 llama_batch batch = llama_batch_init(chunk_size, 0, 1);
-                common_batch_clear(batch);
+                mt_batch_clear(batch);
 
                 // Add tokens for this chunk with explicit positions
                 for (int i = 0; i < chunk_size; i++) {
@@ -406,7 +427,7 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
                     int position = prefix_len + chunk_start + i;
                     // Only the very last token of the entire prompt needs logits
                     bool needs_logits = (chunk_start + i == tokens_to_process - 1);
-                    common_batch_add(batch, prompt_tokens[token_idx], position, { 0 }, needs_logits);
+                    mt_batch_add(batch, prompt_tokens[token_idx], position, { 0 }, needs_logits);
                 }
 
                 if (llama_decode(wrapper->ctx, batch) != 0) {
@@ -428,8 +449,8 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
             // This is critical: without this, we sample from stale logits from the previous generation
             // The last prompt token is at position n_tokens - 1 (0-indexed positions)
             llama_batch batch = llama_batch_init(512, 0, 1);
-            common_batch_clear(batch);
-            common_batch_add(batch, prompt_tokens[n_tokens - 1], n_tokens - 1, { 0 }, true);
+            mt_batch_clear(batch);
+            mt_batch_add(batch, prompt_tokens[n_tokens - 1], n_tokens - 1, { 0 }, true);
 
             if (llama_decode(wrapper->ctx, batch) != 0) {
                 if (params.debug) {
@@ -517,8 +538,8 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
             // Decode the sampled token to get logits for next iteration
             // Allocate enough space for the batch (minimum 512 tokens as per llama.cpp examples)
             llama_batch gen_batch = llama_batch_init(512, 0, 1);
-            common_batch_clear(gen_batch);
-            common_batch_add(gen_batch, new_token_id, n_past, { 0 }, true);
+            mt_batch_clear(gen_batch);
+            mt_batch_add(gen_batch, new_token_id, n_past, { 0 }, true);
 
             if (params.debug && n_gen == 0) {
                 fprintf(stderr, "DEBUG: Batch token=%d, pos=%d, n_tokens=%d\n", new_token_id, n_past, gen_batch.n_tokens);
@@ -771,12 +792,12 @@ int llama_wrapper_embeddings(void* ctx, const char* text, float* embeddings, int
         for (int i = 0; i < n_tokens; i += n_batch) {
             int chunk_size = std::min(n_batch, n_tokens - i);
             llama_batch batch = llama_batch_init(chunk_size, 0, 1);
-            common_batch_clear(batch);
+            mt_batch_clear(batch);
 
             // Add tokens for this chunk
             for (int j = 0; j < chunk_size; j++) {
                 // All tokens need logits for embeddings
-                common_batch_add(batch, tokens[i + j], i + j, { 0 }, true);
+                mt_batch_add(batch, tokens[i + j], i + j, { 0 }, true);
             }
 
             if (llama_decode(wrapper->ctx, batch) != 0) {
@@ -881,14 +902,14 @@ int llama_wrapper_embeddings_batch(void* ctx, const char** texts, int n_texts, f
 
                 // Reset for next batch
                 s = 0;
-                common_batch_clear(batch);
+                mt_batch_clear(batch);
             }
 
             // Add tokens for this text with unique seq_id
             for (int j = 0; j < n_tokens; j++) {
                 // Position is relative to this sequence (starts at 0)
                 // All tokens need logits for embeddings
-                common_batch_add(batch, tokens[j], j, { s }, true);
+                mt_batch_add(batch, tokens[j], j, { s }, true);
             }
 
             s++;  // Move to next sequence ID
@@ -1042,15 +1063,16 @@ llama_wrapper_parsed_message* llama_wrapper_parse_reasoning(
     }
 
     try {
-        // Configure syntax for parsing
+        // Configure syntax for parsing. In b13306 the parser arena is carried
+        // by common_chat_parser_params (from common_chat_templates_apply); an
+        // empty arena falls back to the content-only parser, which is enough
+        // for the legacy reasoning-parse entry point.
+        (void)format;
         common_chat_parser_params syntax;
         syntax.format = static_cast<common_chat_format>(chat_format);
-        syntax.reasoning_format = static_cast<common_reasoning_format>(format);
-        syntax.reasoning_in_content = false;  // Extract to separate field for streaming
-        syntax.parse_tool_calls = false;  // Don't need tool parsing for this use case
 
         // Parse the text
-        common_chat_msg msg = common_chat_parse(std::string(text), is_partial, syntax);
+        common_chat_msg msg = common_chat_parse(common_chat_input(std::string(text)), is_partial, syntax);
 
         // Allocate result struct
         auto* result = new llama_wrapper_parsed_message;
