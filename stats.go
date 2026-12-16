@@ -33,17 +33,24 @@ type ModelMetadata struct {
 // RuntimeInfo contains current runtime configuration and resource usage.
 type RuntimeInfo struct {
 	ContextSize     int    // Context window size in tokens
-	BatchSize       int    // Batch processing size
-	KVCacheType     string // KV cache quantization type ("f16", "q8_0", "q4_0")
-	KVCacheSizeMB   int    // Estimated KV cache memory usage in MB
+	BatchSize       int    // Logical batch size
+	UBatchSize      int    // Physical batch size
+	KVCacheType     string // KV cache type label ("f16", "q8_0", "q4_0")
+	TypeK           string // K cache data type
+	TypeV           string // V cache data type
+	KVCacheSizeMB   int    // Allocated KV/state cache memory usage in MB
 	GPULayersLoaded int    // Number of layers offloaded to GPU
 	TotalLayers     int    // Total number of layers in model
+	LoadMode        string // Model load mode ("auto", "none", "mmap", ...)
+	OffloadKQV      bool   // Whether KQV ops are offloaded to GPU
+	NoPerf          bool   // Whether context performance timings are disabled
 }
 
 // ModelStats contains comprehensive model statistics and metadata.
 //
 // This includes GPU information, model metadata from GGUF, and runtime
-// configuration. Use Model.Stats() to retrieve these statistics.
+// configuration. Use Context.Stats() to populate Runtime for a specific
+// context, or Model.Stats() for model-level information only.
 type ModelStats struct {
 	GPUs     []GPUInfo     // Information about available CUDA GPUs
 	Metadata ModelMetadata // Model metadata from GGUF file
@@ -105,10 +112,81 @@ func (m *Model) Stats() (*ModelStats, error) {
 		RepoURL:      m.getMetaString("general.repo_url"),
 	}
 
-	// Note: Runtime information (context size, batch size, KV cache type) is
-	// context-specific and should be obtained from Context instances, not Model.
-	// The Runtime field in ModelStats will be zero-valued.
+	// Runtime information is context-specific. Use Context.Stats() or
+	// Context.RuntimeInfo() to populate it.
 
+	return stats, nil
+}
+
+// RuntimeInfo returns the applied runtime configuration for this context.
+//
+// It reports the actual context size, logical/physical batch sizes, KV cache
+// types, cache memory usage, GPU layer count, and model load mode.
+//
+// Example:
+//
+//	info, err := ctx.RuntimeInfo()
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	fmt.Printf("n_ctx=%d n_batch=%d n_ubatch=%d type_k=%s type_v=%s\n",
+//	    info.ContextSize, info.BatchSize, info.UBatchSize, info.TypeK, info.TypeV)
+func (c *Context) RuntimeInfo() (*RuntimeInfo, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.closed {
+		return nil, fmt.Errorf("context is closed")
+	}
+
+	c.model.mu.RLock()
+	defer c.model.mu.RUnlock()
+
+	if c.model.closed {
+		return nil, fmt.Errorf("model is closed")
+	}
+
+	var cInfo C.llama_wrapper_runtime_info
+	C.llama_wrapper_get_runtime_info(c.model.modelPtr, c.contextPtr, &cInfo)
+
+	typeK := C.GoString(&cInfo.type_k[0])
+	typeV := C.GoString(&cInfo.type_v[0])
+	kvType := typeK
+	if typeK != typeV {
+		kvType = typeK + "/" + typeV
+	}
+
+	return &RuntimeInfo{
+		ContextSize:     int(cInfo.n_ctx),
+		BatchSize:       int(cInfo.n_batch),
+		UBatchSize:      int(cInfo.n_ubatch),
+		KVCacheType:     kvType,
+		TypeK:           typeK,
+		TypeV:           typeV,
+		KVCacheSizeMB:   int(cInfo.kv_cache_size_mb),
+		GPULayersLoaded: int(cInfo.gpu_layers),
+		TotalLayers:     int(cInfo.total_layers),
+		LoadMode:        C.GoString(&cInfo.load_mode[0]),
+		OffloadKQV:      bool(cInfo.offload_kqv),
+		NoPerf:          bool(cInfo.no_perf),
+	}, nil
+}
+
+// Stats returns model statistics together with runtime configuration for this
+// context. The returned Runtime field is populated from Context.RuntimeInfo().
+//
+// See also: Model.Stats, Context.RuntimeInfo.
+func (c *Context) Stats() (*ModelStats, error) {
+	info, err := c.RuntimeInfo()
+	if err != nil {
+		return nil, err
+	}
+
+	stats, err := c.model.Stats()
+	if err != nil {
+		return nil, err
+	}
+	stats.Runtime = *info
 	return stats, nil
 }
 
@@ -185,12 +263,29 @@ func (s *ModelStats) String() string {
 
 	// Runtime configuration
 	b.WriteString("Runtime Configuration:\n")
-	fmt.Fprintf(&b, "  Context: %s tokens | Batch: %d tokens\n",
-		formatNumber(s.Runtime.ContextSize), s.Runtime.BatchSize)
-	fmt.Fprintf(&b, "  KV Cache: %s (%s MB)\n",
-		s.Runtime.KVCacheType, formatNumber(s.Runtime.KVCacheSizeMB))
-	fmt.Fprintf(&b, "  GPU Layers: %d/%d\n",
-		s.Runtime.GPULayersLoaded, s.Runtime.TotalLayers)
+	if s.Runtime.UBatchSize > 0 {
+		fmt.Fprintf(&b, "  Context: %s tokens | Batch: %d tokens | UBatch: %d tokens\n",
+			formatNumber(s.Runtime.ContextSize), s.Runtime.BatchSize, s.Runtime.UBatchSize)
+	} else {
+		fmt.Fprintf(&b, "  Context: %s tokens | Batch: %d tokens\n",
+			formatNumber(s.Runtime.ContextSize), s.Runtime.BatchSize)
+	}
+	if s.Runtime.TypeK != "" || s.Runtime.TypeV != "" {
+		fmt.Fprintf(&b, "  KV Cache: %s K=%s V=%s (%s MB)\n",
+			s.Runtime.KVCacheType, s.Runtime.TypeK, s.Runtime.TypeV, formatNumber(s.Runtime.KVCacheSizeMB))
+	} else {
+		fmt.Fprintf(&b, "  KV Cache: %s (%s MB)\n",
+			s.Runtime.KVCacheType, formatNumber(s.Runtime.KVCacheSizeMB))
+	}
+	if s.Runtime.LoadMode != "" {
+		fmt.Fprintf(&b, "  Load Mode: %s\n", s.Runtime.LoadMode)
+	}
+	if s.Runtime.OffloadKQV || s.Runtime.NoPerf {
+		fmt.Fprintf(&b, "  GPU Layers: %d/%d (offload_kqv=%t, no_perf=%t)\n",
+			s.Runtime.GPULayersLoaded, s.Runtime.TotalLayers, s.Runtime.OffloadKQV, s.Runtime.NoPerf)
+	} else {
+		fmt.Fprintf(&b, "  GPU Layers: %d/%d\n", s.Runtime.GPULayersLoaded, s.Runtime.TotalLayers)
+	}
 
 	return b.String()
 }

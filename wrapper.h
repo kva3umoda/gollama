@@ -12,24 +12,31 @@ typedef bool (*llama_progress_callback_wrapper)(float progress, void* user_data)
 
 // Model parameters for loading
 typedef struct {
-    int n_ctx;              // Context size
-    int n_batch;            // Batch size
-    int n_gpu_layers;       // Number of GPU layers
-    int n_threads;          // Number of threads for generation (per token)
-    int n_threads_batch;    // Number of threads for batch processing (prompt)
-    int n_parallel;         // Number of parallel sequences (for batch embeddings)
-    bool f16_memory;        // Use F16 for memory
-    bool mlock;            // Memory lock
-    bool mmap;             // Memory mapping
-    bool embeddings;       // Enable embeddings
-    const char* main_gpu;   // Main GPU
-    const char* tensor_split; // Tensor split
-    const char* kv_cache_type; // KV cache quantization: "f16", "q8_0", "q4_0"
-    const char* flash_attn;    // Flash Attention: "auto", "enabled", "disabled"
+    int n_gpu_layers;       // Number of GPU layers (-1 = all)
+    int load_mode;          // enum llama_load_mode value
+    int split_mode;         // enum llama_split_mode value
+    int main_gpu;           // Main GPU index
+    const char* tensor_split; // Tensor split proportions, e.g. "0.6,0.4"
     bool disable_progress_callback;           // For silent loading
     llama_progress_callback_wrapper progress_callback;  // Custom callback
     void* progress_callback_user_data;        // User data for callback
 } llama_wrapper_model_params;
+
+// Context parameters for creation
+typedef struct {
+    int n_ctx;              // Context size
+    int n_batch;            // Logical batch size
+    int n_ubatch;           // Physical batch size
+    int n_threads;          // Number of threads for generation (per token)
+    int n_threads_batch;    // Number of threads for batch processing (prompt)
+    int n_parallel;         // Number of parallel sequences (for batch embeddings)
+    bool f16_memory;        // Legacy F16 KV cache selector
+    bool embeddings;        // Enable embeddings
+    bool offload_kqv;       // Offload KQV ops and KV cache to GPU
+    bool no_perf;           // Disable context performance timings
+    const char* kv_cache_type; // KV cache quantization: "f16", "q8_0", "q4_0"
+    const char* flash_attn;    // Flash Attention: "auto", "enabled", "disabled"
+} llama_wrapper_context_params;
 
 // Generation parameters
 typedef struct {
@@ -42,6 +49,10 @@ typedef struct {
     bool debug;
     uintptr_t callback_handle; // Handle to Go callback
     bool enable_prefix_caching; // Enable KV cache reuse for matching prefixes
+
+    const int* stop_tokens; // Token-level stop token IDs
+    int stop_tokens_count;
+    bool no_perf;           // Disable sampler performance metrics
 
     // Basic sampling parameters
     float temperature;
@@ -95,8 +106,8 @@ void llama_wrapper_init_logging();
 void* llama_wrapper_model_load(const char* model_path, llama_wrapper_model_params params);
 void llama_wrapper_model_free(void* model);
 
-// Context management (kept for API compatibility)
-void* llama_wrapper_context_create(void* model, llama_wrapper_model_params params);
+// Context management
+void* llama_wrapper_context_create(void* model, llama_wrapper_context_params params);
 void llama_wrapper_context_free(void* ctx);
 
 // Text generation
@@ -196,13 +207,19 @@ bool llama_wrapper_get_gpu_info(int device_id, llama_wrapper_gpu_info* info);
 // Model runtime information
 typedef struct {
     int n_ctx;           // Context size
-    int n_batch;         // Batch size
-    int kv_cache_size_mb; // Estimated KV cache memory usage
+    int n_batch;         // Logical batch size
+    int n_ubatch;        // Physical batch size
+    char type_k[32];     // K cache type name
+    char type_v[32];     // V cache type name
+    char load_mode[32];  // Model load mode name
+    int kv_cache_size_mb; // Allocated KV/state cache memory usage
     int gpu_layers;      // GPU layers loaded
     int total_layers;    // Total layers in model
+    bool offload_kqv;    // Context KQV offload setting
+    bool no_perf;        // Context performance timing setting
 } llama_wrapper_runtime_info;
 
-void llama_wrapper_get_runtime_info(void* model, void* ctx, const char* kv_cache_type, llama_wrapper_runtime_info* info);
+void llama_wrapper_get_runtime_info(void* model, void* ctx, llama_wrapper_runtime_info* info);
 
 #ifdef __cplusplus
 }

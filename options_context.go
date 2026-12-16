@@ -52,6 +52,29 @@ func WithBatch(size int) ContextOption {
 	}
 }
 
+// WithUBatch sets the physical batch size used internally by llama.cpp.
+//
+// The logical batch size (WithBatch) controls how many tokens can be submitted
+// to a single decode call, while n_ubatch controls how many tokens are processed
+// in one physical micro-batch. A smaller ubatch reduces peak memory usage at
+// the cost of throughput. It must not exceed n_batch or n_ctx.
+//
+// Default: 512
+//
+// Example:
+//
+//	// Logical batch 1024, physical batch 512
+//	ctx, err := model.NewContext(
+//	    llama.WithBatch(1024),
+//	    llama.WithUBatch(512),
+//	)
+func WithUBatch(size int) ContextOption {
+	return func(c *contextConfig) {
+		c.ubatchSize = size
+		c.ubatchExplicit = true
+	}
+}
+
 // WithThreads sets the number of threads for token generation.
 // If not specified, defaults to runtime.NumCPU().
 // This also sets threadsBatch to the same value unless WithThreadsBatch is used.
@@ -70,20 +93,20 @@ func WithThreadsBatch(n int) ContextOption {
 	}
 }
 
-// WithF16Memory enables 16-bit floating point memory mode.
+// WithF16Memory selects FP16 precision for the KV cache.
 //
-// When enabled, the context uses FP16 precision for KV cache storage, reducing
-// memory usage at the cost of slight accuracy loss. Most useful when working
-// with very long contexts or memory-constrained environments.
-//
-// Default: false (uses FP32 for KV cache)
+// Deprecated: use WithKVCacheType("f16") instead. This option is kept for
+// backwards compatibility and maps to the same F16 KV cache type. Note that
+// F16 is already the llama.cpp default; gollama's default KV cache type is
+// q8_0 to save VRAM.
 //
 // Example:
 //
-//	ctx, err := model.NewContext(llama.WithF16Memory())
+//	ctx, err := model.NewContext(llama.WithKVCacheType("f16"))
 func WithF16Memory() ContextOption {
 	return func(c *contextConfig) {
 		c.f16Memory = true
+		c.kvCacheType = "f16"
 	}
 }
 
@@ -132,16 +155,12 @@ func WithEmbeddings() ContextOption {
 //
 //	// Extreme memory savings (accept quality loss)
 //	ctx, err := model.NewContext(llama.WithKVCacheType("q4_0"))
+//
+// Invalid values are rejected by NewContext with an "unknown kv cache type"
+// error.
 func WithKVCacheType(cacheType string) ContextOption {
 	return func(c *contextConfig) {
-		// Validate cache type
-		switch cacheType {
-		case "f16", "q8_0", "q4_0":
-			c.kvCacheType = cacheType
-		default:
-			// Silently ignore invalid types and keep default
-			// This prevents hard failures from typos while maintaining sensible behaviour
-		}
+		c.kvCacheType = cacheType
 	}
 }
 
@@ -177,16 +196,47 @@ func WithKVCacheType(cacheType string) ContextOption {
 //	    llama.WithKVCacheType("f16"),
 //	    llama.WithFlashAttn("disabled"),
 //	)
+//
+// Invalid values are rejected by NewContext with an "unknown flash attention
+// mode" error.
 func WithFlashAttn(mode string) ContextOption {
 	return func(c *contextConfig) {
-		// Validate flash attention mode
-		switch mode {
-		case "auto", "enabled", "disabled":
-			c.flashAttn = mode
-		default:
-			// Silently ignore invalid modes and keep default
-			// This prevents hard failures from typos while maintaining sensible behaviour
-		}
+		c.flashAttn = mode
+	}
+}
+
+// WithOffloadKQV controls whether KQV ops (including the KV cache) are
+// offloaded to the GPU.
+//
+// Keeping this enabled is recommended when using GPU acceleration. Disabling it
+// can reduce VRAM usage at the cost of slower attention computation.
+//
+// Default: true (matches llama.cpp defaults)
+//
+// Example:
+//
+//	ctx, err := model.NewContext(llama.WithOffloadKQV(false))
+func WithOffloadKQV(enabled bool) ContextOption {
+	return func(c *contextConfig) {
+		c.offloadKQV = enabled
+	}
+}
+
+// WithContextNoPerf controls whether llama.cpp collects context performance
+// timings.
+//
+// When enabled, timing measurements are skipped. This is the llama.cpp default
+// and avoids small timing overheads in production. Set to false if you need
+// performance counters from the context.
+//
+// Default: true (timings disabled)
+//
+// Example:
+//
+//	ctx, err := model.NewContext(llama.WithContextNoPerf(false))
+func WithContextNoPerf(enabled bool) ContextOption {
+	return func(c *contextConfig) {
+		c.contextNoPerf = enabled
 	}
 }
 
@@ -262,11 +312,14 @@ func WithPrefixCaching(enabled bool) ContextOption {
 // Default values set in defaultContextConfig:
 // - contextSize: 0 (use model's native max)
 // - batchSize: 512
+// - ubatchSize: 512
 // - threads: runtime.NumCPU()
 // - threadsBatch: 0 (same as threads)
 // - nParallel: 1 (8 for embeddings)
 // - f16Memory: false
 // - embeddings: false
+// - offloadKQV: true
+// - contextNoPerf: true
 // - prefixCaching: true
 // - kvCacheType: "q8_0"
 // - flashAttn: "auto"

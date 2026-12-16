@@ -564,7 +564,10 @@ var _ = Describe("Model.GenerateChannel", func() {
 			}
 
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result.String()).NotTo(BeEmpty())
+			output := result.String()
+			Expect(output).NotTo(ContainSubstring("."))
+			Expect(output).NotTo(ContainSubstring("!"))
+			Expect(output).NotTo(ContainSubstring("?"))
 		})
 	})
 

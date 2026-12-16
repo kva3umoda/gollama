@@ -3,6 +3,7 @@ package llama
 import (
 	"fmt"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -88,6 +89,91 @@ func (m *Model) isClosed() bool {
 
 // Config types are defined in types.go
 
+// splitModeValue converts a split mode name to the llama_split_mode C value.
+func splitModeValue(mode string) (int, error) {
+	switch mode {
+	case "none":
+		return 0, nil
+	case "layer":
+		return 1, nil
+	case "row":
+		return 2, nil
+	case "tensor":
+		return 3, nil
+	default:
+		return 0, fmt.Errorf("unknown split mode: %q (expected none, layer, row, or tensor)", mode)
+	}
+}
+
+// resolveModelConfig validates model options and resolves derived values.
+func resolveModelConfig(config *modelConfig) (int, int, error) {
+	if config.gpuLayers < -1 {
+		return 0, 0, fmt.Errorf("invalid GPU layers: %d (must be >= 0 or -1 for all layers)", config.gpuLayers)
+	}
+	splitMode, err := splitModeValue(config.splitMode)
+	if err != nil {
+		return 0, 0, err
+	}
+	loadMode := resolveModelLoadMode(*config)
+	switch loadMode {
+	case LoadModeAuto, LoadModeNone, LoadModeMMap, LoadModeMLock, LoadModeMMapMLock, LoadModeDirectIO:
+	default:
+		return 0, 0, fmt.Errorf("invalid load mode: %d", loadMode)
+	}
+	return splitMode, int(loadMode), nil
+}
+
+// validateContextConfig checks option values that do not depend on model size.
+func validateContextConfig(config *contextConfig) error {
+	switch config.kvCacheType {
+	case "f16", "q8_0", "q4_0":
+	default:
+		return fmt.Errorf("unknown kv cache type: %q (expected f16, q8_0, or q4_0)", config.kvCacheType)
+	}
+	switch config.flashAttn {
+	case "auto", "enabled", "disabled":
+	default:
+		return fmt.Errorf("unknown flash attention mode: %q (expected auto, enabled, or disabled)", config.flashAttn)
+	}
+	if config.ubatchSize <= 0 {
+		return fmt.Errorf("invalid n_ubatch: %d (must be > 0)", config.ubatchSize)
+	}
+	if config.ubatchExplicit {
+		if config.ubatchSize > config.batchSize {
+			return fmt.Errorf("n_ubatch (%d) must not exceed n_batch (%d)", config.ubatchSize, config.batchSize)
+		}
+		if config.contextSize > 0 && config.ubatchSize > config.contextSize {
+			return fmt.Errorf("n_ubatch (%d) must not exceed n_ctx (%d)", config.ubatchSize, config.contextSize)
+		}
+	}
+	return nil
+}
+
+// resolveContextBatchLimits normalises batch sizes and validates implicit ubatch.
+func resolveContextBatchLimits(config *contextConfig) error {
+	if config.batchSize <= 0 {
+		config.batchSize = defaultContextConfig.batchSize
+	}
+	if config.batchSize > config.contextSize {
+		config.batchSize = config.contextSize
+	}
+	if !config.ubatchExplicit {
+		if config.ubatchSize > config.batchSize {
+			config.ubatchSize = config.batchSize
+		}
+		if config.ubatchSize > config.contextSize {
+			config.ubatchSize = config.contextSize
+		}
+	}
+	if config.ubatchSize > config.batchSize {
+		return fmt.Errorf("n_ubatch (%d) must not exceed n_batch (%d)", config.ubatchSize, config.batchSize)
+	}
+	if config.ubatchSize > config.contextSize {
+		return fmt.Errorf("n_ubatch (%d) must not exceed n_ctx (%d)", config.ubatchSize, config.contextSize)
+	}
+	return nil
+}
+
 // LoadModel loads a GGUF model from the specified path.
 //
 // The path must point to a valid GGUF format model file. Legacy GGML formats
@@ -128,15 +214,23 @@ func LoadModel(path string, opts ...ModelOption) (*Model, error) {
 		opt(&config)
 	}
 
+	// Validate options
+	mainGPU := 0
+	if config.mainGPU != "" {
+		parsed, err := strconv.Atoi(config.mainGPU)
+		if err != nil || parsed < 0 {
+			return nil, fmt.Errorf("invalid main_gpu %q: must be a non-negative integer", config.mainGPU)
+		}
+		mainGPU = parsed
+	}
+	splitMode, loadMode, err := resolveModelConfig(&config)
+	if err != nil {
+		return nil, err
+	}
+
 	// Convert Go config to C struct for model loading
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-
-	var cMainGPU *C.char
-	if config.mainGPU != "" {
-		cMainGPU = C.CString(config.mainGPU)
-		defer C.free(unsafe.Pointer(cMainGPU))
-	}
 
 	var cTensorSplit *C.char
 	if config.tensorSplit != "" {
@@ -145,20 +239,11 @@ func LoadModel(path string, opts ...ModelOption) (*Model, error) {
 	}
 
 	params := C.llama_wrapper_model_params{
-		n_ctx:           0, // Not used for model loading
-		n_batch:         0, // Not used for model loading
-		n_gpu_layers:    C.int(config.gpuLayers),
-		n_threads:       0, // Not used for model loading
-		n_threads_batch: 0, // Not used for model loading
-		n_parallel:      0, // Not used for model loading
-		f16_memory:      false,
-		mlock:           C.bool(config.mlock),
-		mmap:            C.bool(config.mmap),
-		embeddings:      false,
-		main_gpu:        cMainGPU,
-		tensor_split:    cTensorSplit,
-		kv_cache_type:   nil,
-		flash_attn:      nil,
+		n_gpu_layers: C.int(config.gpuLayers),
+		load_mode:    C.int(loadMode),
+		split_mode:   C.int(splitMode),
+		main_gpu:     C.int(mainGPU),
+		tensor_split: cTensorSplit,
 	}
 
 	// Configure progress callback if requested
@@ -250,6 +335,14 @@ func (m *Model) NewContext(opts ...ContextOption) (*Context, error) {
 		opt(&config)
 	}
 
+	// Validate option values before creating native resources
+	if config.contextSize < 0 {
+		return nil, fmt.Errorf("invalid context size: %d (must be >= 0)", config.contextSize)
+	}
+	if err := validateContextConfig(&config); err != nil {
+		return nil, err
+	}
+
 	// Auto-set nParallel for embeddings if not explicitly configured
 	if config.embeddings && config.nParallel == 1 {
 		config.nParallel = 8
@@ -261,9 +354,9 @@ func (m *Model) NewContext(opts ...ContextOption) (*Context, error) {
 		config.contextSize = nativeContext
 	}
 
-	// Optimisation: clamp batch size to context size
-	if config.batchSize > config.contextSize {
-		config.batchSize = config.contextSize
+	// Normalise batch sizes and validate ubatch against final limits
+	if err := resolveContextBatchLimits(&config); err != nil {
+		return nil, err
 	}
 
 	// Convert Go config to C struct for context creation
@@ -279,19 +372,17 @@ func (m *Model) NewContext(opts ...ContextOption) (*Context, error) {
 		defer C.free(unsafe.Pointer(cFlashAttn))
 	}
 
-	params := C.llama_wrapper_model_params{
+	params := C.llama_wrapper_context_params{
 		n_ctx:           C.int(config.contextSize),
 		n_batch:         C.int(config.batchSize),
-		n_gpu_layers:    0, // Not used for context creation (model already loaded)
+		n_ubatch:        C.int(config.ubatchSize),
 		n_threads:       C.int(config.threads),
 		n_threads_batch: C.int(config.threadsBatch),
 		n_parallel:      C.int(config.nParallel),
 		f16_memory:      C.bool(config.f16Memory),
-		mlock:           false, // Not used for context creation
-		mmap:            false, // Not used for context creation
 		embeddings:      C.bool(config.embeddings),
-		main_gpu:        nil, // Not used for context creation
-		tensor_split:    nil, // Not used for context creation
+		offload_kqv:     C.bool(config.offloadKQV),
+		no_perf:         C.bool(config.contextNoPerf),
 		kv_cache_type:   cKVCacheType,
 		flash_attn:      cFlashAttn,
 	}

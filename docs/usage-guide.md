@@ -226,11 +226,18 @@ when finished, close model when done with weights.
 Options use the functional options pattern, separated into ModelOption and ContextOption.
 
 **Model options** (affect weight loading): `WithGPULayers`, `WithMLock`, `WithMMap`,
-`WithMainGPU`, `WithTensorSplit`, `WithSilentLoading`, `WithProgressCallback`
+`WithLoadMode`, `WithSplitMode`, `WithMainGPU`, `WithTensorSplit`, `WithSilentLoading`,
+`WithProgressCallback`
 
-**Context options** (affect execution): `WithContext`, `WithBatch`, `WithThreads`,
-`WithThreadsBatch`, `WithF16Memory`, `WithEmbeddings`, `WithKVCacheType`, `WithFlashAttn`,
-`WithParallel`, `WithPrefixCaching`
+**Context options** (affect execution): `WithContext`, `WithBatch`, `WithUBatch`, `WithThreads`,
+`WithThreadsBatch`, `WithF16Memory` (deprecated), `WithEmbeddings`, `WithKVCacheType`,
+`WithFlashAttn`, `WithOffloadKQV`, `WithContextNoPerf`, `WithParallel`, `WithPrefixCaching`
+
+**Generation options** include sampling controls plus `WithStopWords`, `WithStopTokens`,
+`WithTemperature`, and `WithSamplerNoPerf`.
+
+Invalid `WithKVCacheType` and `WithFlashAttn` values are rejected by `NewContext` with clear
+errors instead of silently falling back to defaults.
 
 See the [option documentation](https://pkg.go.dev/github.com/godeps/gollama#pkg-functions) for
 complete details, defaults, and usage examples.
@@ -575,7 +582,7 @@ response, _ := ctx.Generate("Hello", llama.WithMaxTokens(50))
 | Options mixed together | ModelOption vs ContextOption | Type-safe separation |
 | `model.Generate()` | `ctx.Generate()` | Generation on context |
 | Internal context pool | Explicit context creation | More control, clearer ownership |
-| `model.Stats().Runtime` | N/A (removed) | Context-specific info removed from model stats |
+| `model.Stats().Runtime` | `ctx.Stats().Runtime` or `ctx.RuntimeInfo()` | Runtime config is context-specific |
 
 ## Performance tips
 
@@ -605,7 +612,8 @@ ctx, _ := model.NewContext(
 )
 ```
 
-Options: `"f32"` (default), `"f16"` (50% reduction), `"q8_0"` (75% reduction), `"q4_0"` (87% reduction)
+Options: `"f16"`, `"q8_0"` (default), `"q4_0"`. `WithF16Memory()` is deprecated and maps to
+`"f16"`.
 
 ### Flash Attention
 
@@ -614,7 +622,7 @@ Enable Flash Attention for faster attention computation and lower memory usage:
 ```go
 ctx, _ := model.NewContext(
     llama.WithContext(8192),
-    llama.WithFlashAttn(), // Requires compatible GPU (Ampere+ for CUDA)
+    llama.WithFlashAttn("enabled"), // Requires compatible GPU (Ampere+ for CUDA)
 )
 ```
 
@@ -624,10 +632,26 @@ Larger batches = better GPU utilization, but more VRAM:
 
 ```go
 // High throughput (needs more VRAM)
-ctx, _ := model.NewContext(llama.WithBatch(2048))
+ctx, _ := model.NewContext(
+    llama.WithBatch(2048),
+    llama.WithUBatch(512),
+)
 
 // Lower memory usage
 ctx, _ := model.NewContext(llama.WithBatch(512))
+```
+
+`n_ubatch` is the physical micro-batch size and must not exceed `n_batch` or `n_ctx`.
+`WithOffloadKQV(false)` keeps KQV work on the CPU; `WithContextNoPerf(false)` enables context
+timing counters; `WithSamplerNoPerf(true)` disables sampler timing counters.
+
+Runtime configuration can be inspected with `ctx.RuntimeInfo()` or `ctx.Stats().Runtime`:
+
+```go
+info, _ := ctx.RuntimeInfo()
+fmt.Printf("n_ctx=%d n_batch=%d n_ubatch=%d type_k=%s type_v=%s kv=%.1fMB load=%s\n",
+    info.ContextSize, info.BatchSize, info.UBatchSize,
+    info.TypeK, info.TypeV, float64(info.KVCacheSizeMB), info.LoadMode)
 ```
 
 ### Thread configuration

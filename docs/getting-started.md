@@ -183,7 +183,7 @@ Now that the library works, here's how to integrate it into your Go application:
    // Create execution context (ContextOption: WithContext, WithBatch, etc.)
    ctx, err := model.NewContext(
        llama.WithContext(2048),
-       llama.WithF16Memory(),
+       llama.WithKVCacheType("f16"),
    )
    if err != nil {
        return err

@@ -242,7 +242,7 @@ llama.cpp/sampling.o: llama.cpp/ggml.o
 llama.cpp/log.o: llama.cpp/ggml.o
 	$(CXX) $(CXXFLAGS) -I./llama.cpp -I./llama.cpp/common -I./llama.cpp/ggml/include -I./llama.cpp/include llama.cpp/common/log.cpp -o llama.cpp/log.o -c $(LDFLAGS)
 
-wrapper.o:
+wrapper.o: wrapper.cpp wrapper.h
 	$(CXX) $(CXXFLAGS) -I./llama.cpp -I./llama.cpp/common -I./llama.cpp/ggml/include -I./llama.cpp/include wrapper.cpp -o wrapper.o -c $(LDFLAGS)
 
 # All Go bindings are now handled through wrapper.cpp

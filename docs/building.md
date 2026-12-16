@@ -310,12 +310,14 @@ The API separates options into **ModelOption** (affects how weights are loaded) 
 ```go
 model, _ := llama.LoadModel(
     "model.gguf",
-    llama.WithGPULayers(-1),              // Offload all layers to GPU
-    llama.WithMLock(),                    // Lock model in RAM (prevents swapping)
-    llama.WithMMap(true),                 // Enable memory mapping
-    llama.WithMainGPU(0),                 // Primary GPU for multi-GPU
-    llama.WithTensorSplit([]float32{0.7, 0.3}), // Split across GPUs
-    llama.WithSilentLoading(),            // Suppress progress output
+    llama.WithGPULayers(-1),                // Offload all layers to GPU
+    llama.WithMLock(),                      // Lock model in RAM (prevents swapping)
+    llama.WithMMap(true),                   // Enable memory mapping (mapped to load mode)
+    llama.WithLoadMode(llama.LoadModeMMap), // Explicit load mode overrides mmap/mlock flags
+    llama.WithSplitMode("layer"),           // none, layer, row, or tensor
+    llama.WithMainGPU("0"),                 // Primary GPU index for multi-GPU
+    llama.WithTensorSplit("0.6,0.4"),       // Comma-separated GPU proportions
+    llama.WithSilentLoading(),              // Suppress progress output
 )
 ```
 
@@ -323,18 +325,24 @@ model, _ := llama.LoadModel(
 
 ```go
 ctx, _ := model.NewContext(
-    llama.WithContext(8192),        // Context window size
-    llama.WithBatch(512),           // Batch size for parallel processing
-    llama.WithThreads(16),          // CPU threads for inference
-    llama.WithThreadsBatch(16),     // CPU threads for batch processing
-    llama.WithF16Memory(),          // Use float16 for KV cache (saves VRAM)
-    llama.WithEmbeddings(),         // Enable embedding mode
-    llama.WithKVCacheType("q8_0"),  // Quantized KV cache (saves VRAM)
-    llama.WithFlashAttn(),          // Enable Flash Attention (faster)
-    llama.WithParallel(4),          // Number of parallel sequences
-    llama.WithPrefixCaching(),      // Cache common prompt prefixes
+    llama.WithContext(8192),            // Context window size
+    llama.WithBatch(2048),              // Logical batch size
+    llama.WithUBatch(512),              // Physical batch size (<= n_batch and n_ctx)
+    llama.WithThreads(16),              // CPU threads for inference
+    llama.WithThreadsBatch(16),         // CPU threads for batch processing
+    llama.WithEmbeddings(),             // Enable embedding mode
+    llama.WithKVCacheType("q8_0"),      // KV cache type: f16, q8_0, q4_0
+    llama.WithFlashAttn("auto"),        // auto, enabled, or disabled
+    llama.WithOffloadKQV(true),         // Offload KQV ops and KV cache to GPU
+    llama.WithContextNoPerf(true),      // Disable context timing counters
+    llama.WithParallel(4),              // Number of parallel sequences
+    llama.WithPrefixCaching(true),      // Cache common prompt prefixes
 )
 ```
+
+`WithF16Memory()` is deprecated; use `WithKVCacheType("f16")`. Invalid KV cache types, flash
+attention modes, `n_ubatch` limits, split modes, tensor split strings, GPU layer counts, and
+`main_gpu` values return errors instead of being silently ignored.
 
 See the [API guide](api-guide.md) for detailed option explanations and usage patterns.
 

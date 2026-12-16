@@ -65,7 +65,7 @@ func main() {
 	targetCtx, err := target.NewContext(
 		llama.WithContext(*context),
 		llama.WithThreads(runtime.NumCPU()),
-		llama.WithF16Memory(),
+		llama.WithKVCacheType("f16"),
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating target context: %v\n", err)
@@ -89,7 +89,7 @@ func main() {
 	draftCtx, err := draft.NewContext(
 		llama.WithContext(*context),
 		llama.WithThreads(runtime.NumCPU()),
-		llama.WithF16Memory(),
+		llama.WithKVCacheType("f16"),
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating draft context: %v\n", err)

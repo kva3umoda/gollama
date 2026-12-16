@@ -6,12 +6,17 @@
 #include "llama.cpp/common/speculative.h"
 #include "llama.cpp/common/chat.h"
 #include "llama.cpp/third_party/nlohmann/json.hpp"
+#include "llama.cpp/src/llama-ext.h"
 
 #include <string>
 #include <vector>
 #include <initializer_list>
 #include <memory>
 #include <cstring>
+#include <cmath>
+#include <cerrno>
+#include <cstdlib>
+#include <algorithm>
 
 // CUDA backend header for GPU info
 #ifdef GGML_USE_CUDA
@@ -81,12 +86,17 @@ extern bool goProgressCallback(float progress, void* user_data);
 // Separate wrappers for model and context
 struct llama_wrapper_model_t {
     llama_model* model;
-    int n_gpu_layers;  // Number of GPU layers requested (for stats reporting)
+    int n_gpu_layers;              // Number of GPU layers requested (for stats reporting)
+    llama_load_mode load_mode;     // Load mode passed to llama.cpp
 };
 
 struct llama_wrapper_context_t {
     llama_context* ctx;
-    llama_model* model;  // Reference to parent model
+    llama_model* model;            // Reference to parent model
+    ggml_type type_k;              // Applied K cache type
+    ggml_type type_v;              // Applied V cache type
+    bool offload_kqv;              // Applied KQV offload setting
+    bool no_perf;                  // Applied performance timing setting
     std::vector<int> cached_tokens;  // Cache for prefix matching optimisation
 };
 
@@ -107,18 +117,77 @@ static bool silent_progress_callback(float progress, void* user_data) {
     return true;  // Continue loading
 }
 
+// Trim leading and trailing ASCII whitespace.
+static std::string trim_copy(const std::string & value) {
+    const char * ws = " \t\r\n";
+    size_t begin = value.find_first_not_of(ws);
+    if (begin == std::string::npos) {
+        return "";
+    }
+    size_t end = value.find_last_not_of(ws);
+    return value.substr(begin, end - begin + 1);
+}
+
+// Parse comma-separated tensor split proportions into a fixed-size device array.
+static bool parse_tensor_split(const char * raw, std::vector<float> & out, std::string & error) {
+    out.assign(llama_max_devices(), 0.0f);
+    if (raw == nullptr || raw[0] == '\0') {
+        return true;
+    }
+
+    std::string input(raw);
+    size_t start = 0;
+    size_t index = 0;
+    while (true) {
+        size_t separator = input.find(',', start);
+        std::string item = trim_copy(input.substr(start, separator == std::string::npos ? std::string::npos : separator - start));
+        if (item.empty()) {
+            error = "empty entry in tensor_split";
+            return false;
+        }
+        if (index >= out.size()) {
+            error = "too many entries in tensor_split (max " + std::to_string(out.size()) + ")";
+            return false;
+        }
+
+        errno = 0;
+        char * end = nullptr;
+        float value = std::strtof(item.c_str(), &end);
+        if (end == item.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(value) || value < 0.0f) {
+            error = "invalid tensor_split value '" + item + "'";
+            return false;
+        }
+        out[index++] = value;
+
+        if (separator == std::string::npos) {
+            break;
+        }
+        start = separator + 1;
+    }
+
+    return true;
+}
+
 // Convert our params to llama.cpp model params
-static struct llama_model_params convert_model_params(llama_wrapper_model_params params) {
+static struct llama_model_params convert_model_params(llama_wrapper_model_params params, const float * tensor_split) {
     struct llama_model_params model_params = llama_model_default_params();
 
-    // Only set n_gpu_layers if not -1 (which means "use default/all layers")
-    // llama.cpp default is 999 which effectively means all layers
+    // -1 means "all layers" and is also the llama.cpp default
     if (params.n_gpu_layers != -1) {
         model_params.n_gpu_layers = params.n_gpu_layers;
     }
 
-    model_params.main_gpu = params.main_gpu ? atoi(params.main_gpu) : 0;
-    model_params.no_host = false;  // Use host buffers (b6709 added field)
+    model_params.load_mode = static_cast<llama_load_mode>(params.load_mode);
+    model_params.split_mode = static_cast<llama_split_mode>(params.split_mode);
+    model_params.main_gpu = params.main_gpu;
+    model_params.no_host = false;
+
+    if (tensor_split != nullptr) {
+        model_params.tensor_split = tensor_split;
+        if (model_params.split_mode == LLAMA_SPLIT_MODE_NONE) {
+            model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        }
+    }
 
     // Configure progress callback
     if (params.disable_progress_callback) {
@@ -128,23 +197,36 @@ static struct llama_model_params convert_model_params(llama_wrapper_model_params
         model_params.progress_callback = params.progress_callback;
         model_params.progress_callback_user_data = params.progress_callback_user_data;
     }
-    // Otherwise NULL → llama.cpp installs default dot printer
+    // Otherwise NULL -> llama.cpp installs default dot printer
 
     return model_params;
 }
 
 // Convert our params to llama.cpp context params
-static struct llama_context_params convert_context_params(llama_wrapper_model_params params) {
-    struct llama_context_params ctx_params = llama_context_default_params();
+static bool convert_context_params(llama_wrapper_context_params params, struct llama_context_params & ctx_params, std::string & error) {
+    ctx_params = llama_context_default_params();
     ctx_params.n_ctx = params.n_ctx > 0 ? params.n_ctx : 2048;
     ctx_params.n_batch = params.n_batch > 0 ? params.n_batch : 512;
+    if (params.n_ubatch > 0) {
+        if (params.n_ubatch > (int) ctx_params.n_batch) {
+            error = "n_ubatch (" + std::to_string(params.n_ubatch) + ") must not exceed n_batch (" + std::to_string(ctx_params.n_batch) + ")";
+            return false;
+        }
+        if (params.n_ubatch > (int) ctx_params.n_ctx) {
+            error = "n_ubatch (" + std::to_string(params.n_ubatch) + ") must not exceed n_ctx (" + std::to_string(ctx_params.n_ctx) + ")";
+            return false;
+        }
+        ctx_params.n_ubatch = static_cast<uint32_t>(params.n_ubatch);
+    }
     ctx_params.n_threads = params.n_threads > 0 ? params.n_threads : 4;
     ctx_params.n_threads_batch = params.n_threads_batch > 0 ? params.n_threads_batch : ctx_params.n_threads;
     ctx_params.n_seq_max = params.n_parallel > 0 ? params.n_parallel : 1;
     ctx_params.embeddings = params.embeddings;
+    ctx_params.offload_kqv = params.offload_kqv;
+    ctx_params.no_perf = params.no_perf;
 
-    // Set KV cache quantization type
-    if (params.kv_cache_type != nullptr) {
+    bool kv_type_set = false;
+    if (params.kv_cache_type != nullptr && params.kv_cache_type[0] != '\0') {
         std::string cache_type(params.kv_cache_type);
         if (cache_type == "f16") {
             ctx_params.type_k = GGML_TYPE_F16;
@@ -155,12 +237,18 @@ static struct llama_context_params convert_context_params(llama_wrapper_model_pa
         } else if (cache_type == "q4_0") {
             ctx_params.type_k = GGML_TYPE_Q4_0;
             ctx_params.type_v = GGML_TYPE_Q4_0;
+        } else {
+            error = "unknown kv cache type: '" + cache_type + "'";
+            return false;
         }
-        // If unrecognized, leave as default (f16)
+        kv_type_set = true;
+    }
+    if (!kv_type_set && params.f16_memory) {
+        ctx_params.type_k = GGML_TYPE_F16;
+        ctx_params.type_v = GGML_TYPE_F16;
     }
 
-    // Set Flash Attention mode
-    if (params.flash_attn != nullptr) {
+    if (params.flash_attn != nullptr && params.flash_attn[0] != '\0') {
         std::string fa_mode(params.flash_attn);
         if (fa_mode == "enabled") {
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -168,11 +256,13 @@ static struct llama_context_params convert_context_params(llama_wrapper_model_pa
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         } else if (fa_mode == "auto") {
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        } else {
+            error = "unknown flash attention mode: '" + fa_mode + "'";
+            return false;
         }
-        // If unrecognized, leave as default (auto)
     }
 
-    return ctx_params;
+    return true;
 }
 
 void* llama_wrapper_model_load(const char* model_path, llama_wrapper_model_params params) {
@@ -180,13 +270,40 @@ void* llama_wrapper_model_load(const char* model_path, llama_wrapper_model_param
         g_last_error = "Model path cannot be null";
         return nullptr;
     }
+    if (params.n_gpu_layers < -1) {
+        g_last_error = "invalid n_gpu_layers: " + std::to_string(params.n_gpu_layers) + " (must be >= 0 or -1)";
+        return nullptr;
+    }
+    if (params.main_gpu < 0) {
+        g_last_error = "invalid main_gpu: " + std::to_string(params.main_gpu) + " (must be >= 0)";
+        return nullptr;
+    }
+    if (params.load_mode < LLAMA_LOAD_MODE_AUTO || params.load_mode > LLAMA_LOAD_MODE_DIRECT_IO) {
+        g_last_error = "invalid load_mode: " + std::to_string(params.load_mode);
+        return nullptr;
+    }
+    if (params.split_mode < LLAMA_SPLIT_MODE_NONE || params.split_mode > LLAMA_SPLIT_MODE_TENSOR) {
+        g_last_error = "invalid split_mode: " + std::to_string(params.split_mode);
+        return nullptr;
+    }
 
     try {
+        // Parse tensor split before touching the model so errors are clear.
+        std::vector<float> tensor_split_storage;
+        const bool has_tensor_split = params.tensor_split != nullptr && params.tensor_split[0] != '\0';
+        if (has_tensor_split) {
+            std::string parse_error;
+            if (!parse_tensor_split(params.tensor_split, tensor_split_storage, parse_error)) {
+                g_last_error = "invalid tensor_split: " + parse_error;
+                return nullptr;
+            }
+        }
+
         // Initialize llama backend
         llama_backend_init();
 
         // Load model (weights only)
-        auto model_params = convert_model_params(params);
+        auto model_params = convert_model_params(params, has_tensor_split ? tensor_split_storage.data() : nullptr);
         llama_model* model = llama_model_load_from_file(model_path, model_params);
         if (!model) {
             g_last_error = "Failed to load model from: " + std::string(model_path);
@@ -196,9 +313,9 @@ void* llama_wrapper_model_load(const char* model_path, llama_wrapper_model_param
         // Create wrapper (model only, no context)
         auto wrapper = new llama_wrapper_model_t();
         wrapper->model = model;
-        // Store n_gpu_layers for stats reporting
-        // If -1 was passed (meaning "use default"), llama.cpp uses 999 layers
-        wrapper->n_gpu_layers = (params.n_gpu_layers == -1) ? 999 : params.n_gpu_layers;
+        // Store GPU layers for stats reporting (-1 means all layers)
+        wrapper->n_gpu_layers = (params.n_gpu_layers == -1) ? llama_model_n_layer(model) : params.n_gpu_layers;
+        wrapper->load_mode = model_params.load_mode;
 
         return wrapper;
     } catch (const std::exception& e) {
@@ -218,7 +335,7 @@ void llama_wrapper_model_free(void* model) {
     delete wrapper;
 }
 
-void* llama_wrapper_context_create(void* model, llama_wrapper_model_params params) {
+void* llama_wrapper_context_create(void* model, llama_wrapper_context_params params) {
     if (!model) {
         g_last_error = "Model cannot be null";
         return nullptr;
@@ -228,7 +345,12 @@ void* llama_wrapper_context_create(void* model, llama_wrapper_model_params param
         auto model_wrapper = static_cast<llama_wrapper_model_t*>(model);
 
         // Create context from model
-        auto ctx_params = convert_context_params(params);
+        struct llama_context_params ctx_params;
+        std::string error;
+        if (!convert_context_params(params, ctx_params, error)) {
+            g_last_error = error;
+            return nullptr;
+        }
         llama_context* ctx = llama_init_from_model(model_wrapper->model, ctx_params);
         if (!ctx) {
             g_last_error = "Failed to create context";
@@ -239,6 +361,10 @@ void* llama_wrapper_context_create(void* model, llama_wrapper_model_params param
         auto ctx_wrapper = new llama_wrapper_context_t();
         ctx_wrapper->ctx = ctx;
         ctx_wrapper->model = model_wrapper->model;  // Keep reference to parent model
+        ctx_wrapper->type_k = ctx_params.type_k;
+        ctx_wrapper->type_v = ctx_params.type_v;
+        ctx_wrapper->offload_kqv = ctx_params.offload_kqv;
+        ctx_wrapper->no_perf = ctx_params.no_perf;
 
         return ctx_wrapper;
     } catch (const std::exception& e) {
@@ -294,6 +420,45 @@ static int findCommonPrefix(const std::vector<int>& a, const std::vector<int>& b
         commonLen++;
     }
     return commonLen;
+}
+
+// Find the earliest stop word in text, or npos if none match.
+static size_t find_stop_word_pos(const std::string & text, const llama_wrapper_generate_params & params) {
+    size_t best = std::string::npos;
+    for (int i = 0; i < params.stop_words_count; i++) {
+        const char * stop = params.stop_words[i];
+        if (stop == nullptr || stop[0] == '\0') {
+            continue;
+        }
+        size_t pos = text.find(stop);
+        if (pos != std::string::npos && (best == std::string::npos || pos < best)) {
+            best = pos;
+        }
+    }
+    return best;
+}
+
+// Length of the longest suffix that is a proper prefix of a stop word.
+static size_t partial_stop_suffix_len(const std::string & text, const llama_wrapper_generate_params & params) {
+    size_t keep = 0;
+    for (int i = 0; i < params.stop_words_count; i++) {
+        const char * stop = params.stop_words[i];
+        if (stop == nullptr) {
+            continue;
+        }
+        size_t stop_len = strlen(stop);
+        if (stop_len < 2) {
+            continue;
+        }
+        size_t max_len = std::min(stop_len - 1, text.size());
+        for (size_t len = max_len; len > keep; --len) {
+            if (memcmp(text.data() + text.size() - len, stop, len) == 0) {
+                keep = len;
+                break;
+            }
+        }
+    }
+    return keep;
 }
 
 char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tokens, int prefix_len, llama_wrapper_generate_params params) {
@@ -389,6 +554,7 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
         sampling_params.n_prev = params.n_prev;
         sampling_params.n_probs = params.n_probs;
         sampling_params.ignore_eos = params.ignore_eos;
+        sampling_params.no_perf = params.no_perf;
 
         // Initialise sampler
         common_sampler* sampler = common_sampler_init(wrapper->model, sampling_params);
@@ -469,6 +635,9 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
 
         // Generation loop - follows simple.cpp pattern
         std::string result;
+        size_t emitted_len = 0;
+        bool stop_word_hit = false;
+        bool callback_stopped = false;
         int n_decode = 0;
 
         if (params.debug) {
@@ -496,6 +665,20 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
                 break;
             }
 
+            bool is_stop_token = false;
+            for (int j = 0; j < params.stop_tokens_count; j++) {
+                if (params.stop_tokens[j] == new_token_id) {
+                    is_stop_token = true;
+                    break;
+                }
+            }
+            if (is_stop_token) {
+                if (params.debug) {
+                    fprintf(stderr, "INFO: Stop token encountered\n");
+                }
+                break;
+            }
+
             if (params.debug && n_gen == 0) {
                 fprintf(stderr, "DEBUG: About to convert token to text\n");
             }
@@ -507,25 +690,45 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
                 fprintf(stderr, "DEBUG: Token text: '%s'\n", token_str.c_str());
             }
 
-            // Call callback if provided
-            if (params.callback_handle != 0) {
-                if (!goTokenCallback(params.callback_handle, token_str.c_str())) {
-                    if (params.debug) {
-                        fprintf(stderr, "INFO: Generation stopped by callback\n");
-                    }
-                    break;
-                }
-            }
-
             result += token_str;
 
-            // Check stop words
-            for (int j = 0; j < params.stop_words_count; j++) {
-                if (result.find(params.stop_words[j]) != std::string::npos) {
-                    if (params.debug) {
-                        fprintf(stderr, "INFO: Stop word found, ending generation\n");
+            // Check stop words and trim the stop sequence from output
+            size_t stop_pos = find_stop_word_pos(result, params);
+            if (stop_pos != std::string::npos) {
+                if (params.debug) {
+                    fprintf(stderr, "INFO: Stop word found, ending generation\n");
+                }
+                result.resize(stop_pos);
+                stop_word_hit = true;
+                if (params.callback_handle != 0) {
+                    if (emitted_len > result.size()) {
+                        emitted_len = result.size();
                     }
-                    goto generation_done;
+                    if (result.size() > emitted_len) {
+                        std::string chunk = result.substr(emitted_len);
+                        emitted_len = result.size();
+                        if (!goTokenCallback(params.callback_handle, chunk.c_str())) {
+                            callback_stopped = true;
+                        }
+                    }
+                }
+                goto generation_done;
+            }
+
+            // Call callback if provided, holding back a partial stop-word suffix
+            if (params.callback_handle != 0) {
+                size_t keep = partial_stop_suffix_len(result, params);
+                size_t emit_end = result.size() - keep;
+                if (emit_end > emitted_len) {
+                    std::string chunk = result.substr(emitted_len, emit_end - emitted_len);
+                    emitted_len = emit_end;
+                    if (!goTokenCallback(params.callback_handle, chunk.c_str())) {
+                        if (params.debug) {
+                            fprintf(stderr, "INFO: Generation stopped by callback\n");
+                        }
+                        callback_stopped = true;
+                        break;
+                    }
                 }
             }
 
@@ -570,6 +773,12 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
             if (params.debug && n_gen == 0) {
                 fprintf(stderr, "DEBUG: First iteration complete\n");
             }
+        }
+
+        // Flush any text held back for partial stop-word matching
+        if (params.callback_handle != 0 && !stop_word_hit && !callback_stopped && emitted_len < result.size()) {
+            std::string tail = result.substr(emitted_len);
+            goTokenCallback(params.callback_handle, tail.c_str());
         }
 
 generation_done:
@@ -1200,51 +1409,34 @@ bool llama_wrapper_get_gpu_info(int device_id, llama_wrapper_gpu_info* info) {
 }
 
 // Get runtime information about model and context
-void llama_wrapper_get_runtime_info(void* model, void* ctx, const char* kv_cache_type, llama_wrapper_runtime_info* info) {
-    if (!model || !info) return;
+void llama_wrapper_get_runtime_info(void* model, void* ctx, llama_wrapper_runtime_info* info) {
+    if (!info) return;
+    memset(info, 0, sizeof(*info));
+    if (!model) return;
 
     auto model_wrapper = static_cast<llama_wrapper_model_t*>(model);
 
-    // Get layer counts (llama.cpp uses singular "layer" not "layers")
     info->total_layers = llama_model_n_layer(model_wrapper->model);
-    // GPU layers loaded is minimum of requested and total layers
-    // (can't load more layers than the model has)
-    info->gpu_layers = std::min(model_wrapper->n_gpu_layers, info->total_layers);
+    info->gpu_layers = std::max(0, std::min(model_wrapper->n_gpu_layers, info->total_layers));
+    snprintf(info->load_mode, sizeof(info->load_mode), "%s", llama_load_mode_name(model_wrapper->load_mode));
 
     if (ctx) {
         auto ctx_wrapper = static_cast<llama_wrapper_context_t*>(ctx);
         info->n_ctx = llama_n_ctx(ctx_wrapper->ctx);
         info->n_batch = llama_n_batch(ctx_wrapper->ctx);
+        info->n_ubatch = llama_n_ubatch(ctx_wrapper->ctx);
+        snprintf(info->type_k, sizeof(info->type_k), "%s", ggml_type_name(ctx_wrapper->type_k));
+        snprintf(info->type_v, sizeof(info->type_v), "%s", ggml_type_name(ctx_wrapper->type_v));
+        info->offload_kqv = ctx_wrapper->offload_kqv;
+        info->no_perf = ctx_wrapper->no_perf;
 
-        // Calculate KV cache size properly accounting for GQA/MQA
-        // Formula: 2 * n_ctx * (head_dim * n_head_kv) * n_layers * bytes_per_element
-        int n_embd = llama_model_n_embd(model_wrapper->model);
-        int n_head = llama_model_n_head(model_wrapper->model);
-        int n_head_kv = llama_model_n_head_kv(model_wrapper->model);
-        int head_dim = n_embd / n_head;
-
-        // Determine element size based on quantization type
-        float bytes_per_element = 2.0f;  // Default f16
-
-        if (kv_cache_type) {
-            std::string cache_type(kv_cache_type);
-            if (cache_type == "f16") {
-                bytes_per_element = 2.0f;
-            } else if (cache_type == "q8_0") {
-                bytes_per_element = 1.125f;  // ~1 byte + overhead
-            } else if (cache_type == "q4_0") {
-                bytes_per_element = 0.625f;  // ~0.5 bytes + overhead
-            }
+        // Sum all context-owned cache allocations. This covers regular KV caches,
+        // split dense/SWA caches and recurrent state in hybrid models.
+        long long cache_bytes = 0;
+        for (const auto & entry : llama_get_memory_breakdown(ctx_wrapper->ctx)) {
+            cache_bytes += static_cast<long long>(entry.second.context);
         }
-
-        // K and V cache: n_ctx * head_dim * n_head_kv * 2 (K+V) * n_layers * element_size
-        long long cache_bytes = (long long)info->n_ctx * head_dim * n_head_kv * 2LL * info->total_layers * bytes_per_element;
-        info->kv_cache_size_mb = cache_bytes / (1024 * 1024);
-    } else {
-        // No context - use defaults or zeros
-        info->n_ctx = 0;
-        info->n_batch = 0;
-        info->kv_cache_size_mb = 0;
+        info->kv_cache_size_mb = static_cast<int>(cache_bytes / (1024 * 1024));
     }
 }
 

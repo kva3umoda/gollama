@@ -82,7 +82,7 @@ func main() {
     // 创建执行上下文（ContextOption：WithContext、WithBatch 等）
     ctx, err := model.NewContext(
         llama.WithContext(2048),
-        llama.WithF16Memory(),
+        llama.WithKVCacheType("f16"),
     )
     if err != nil {
         panic(err)

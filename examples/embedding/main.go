@@ -64,7 +64,7 @@ func main() {
 		llama.WithContext(*context),
 		llama.WithThreads(runtime.NumCPU()),
 		llama.WithEmbeddings(),
-		llama.WithF16Memory(),
+		llama.WithKVCacheType("f16"),
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating context: %v\n", err)

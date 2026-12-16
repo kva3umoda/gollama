@@ -31,8 +31,11 @@ func WithGPULayers(n int) ModelOption {
 // WithMLock forces the model to stay in RAM using mlock().
 //
 // When enabled, prevents the operating system from swapping model data to disk.
-// Useful for production environments where consistent latency is critical, but
-// requires sufficient physical RAM and may require elevated privileges.
+// This option is mapped to llama.cpp's load mode: with mmap enabled it selects
+// LoadModeMMapMLock, with mmap disabled it selects LoadModeMLock.
+// Use WithLoadMode to choose the load mode directly.
+//
+// Requires sufficient physical RAM and may require elevated privileges.
 //
 // Default: false (allows OS to manage memory)
 //
@@ -51,7 +54,8 @@ func WithMLock() ModelOption {
 //
 // Memory mapping (mmap) allows the OS to load model data on-demand rather than
 // reading the entire file upfront. This significantly reduces startup time and
-// memory usage. Disable only if you encounter platform-specific issues.
+// memory usage. Disabling mmap maps to LoadModeNone (or LoadModeMLock when
+// combined with WithMLock). Use WithLoadMode to choose the load mode directly.
 //
 // Default: true (enabled)
 //
@@ -67,13 +71,68 @@ func WithMMap(enabled bool) ModelOption {
 	}
 }
 
+// WithLoadMode selects an explicit llama.cpp model load mode.
+//
+// This overrides the load mode derived from WithMMap and WithMLock. Available
+// modes are LoadModeAuto, LoadModeNone, LoadModeMMap, LoadModeMLock,
+// LoadModeMMapMLock, and LoadModeDirectIO.
+//
+// Default: derived from WithMMap/WithMLock (LoadModeMMap by default)
+//
+// Example:
+//
+//	model, err := llama.LoadModel("model.gguf",
+//	    llama.WithLoadMode(llama.LoadModeDirectIO),
+//	)
+func WithLoadMode(mode LoadMode) ModelOption {
+	return func(c *modelConfig) {
+		c.loadMode = mode
+	}
+}
+
+// WithSplitMode controls how the model is split across multiple GPUs.
+//
+// Available modes are "none" (single GPU), "layer" (default), "row", and
+// "tensor". WithTensorSplit works with the layer, row, and tensor modes.
+//
+// Default: "layer"
+//
+// Example:
+//
+//	model, err := llama.LoadModel("model.gguf",
+//	    llama.WithSplitMode("row"),
+//	    llama.WithTensorSplit("0.6,0.4"),
+//	)
+func WithSplitMode(mode string) ModelOption {
+	return func(c *modelConfig) {
+		c.splitMode = mode
+	}
+}
+
+// resolveModelLoadMode maps legacy mmap/mlock flags to llama.cpp load modes.
+func resolveModelLoadMode(c modelConfig) LoadMode {
+	if c.loadMode != LoadModeUnset {
+		return c.loadMode
+	}
+	switch {
+	case c.mmap && c.mlock:
+		return LoadModeMMapMLock
+	case c.mmap:
+		return LoadModeMMap
+	case c.mlock:
+		return LoadModeMLock
+	default:
+		return LoadModeNone
+	}
+}
+
 // WithMainGPU sets the primary GPU device for model execution.
 //
-// Use this option to select a specific GPU in multi-GPU systems. The device
-// string format depends on the backend (e.g. "0" for CUDA device 0). Most
+// Use this option to select a specific GPU in multi-GPU systems. The value must
+// be a non-negative integer device index (e.g. "0" for CUDA device 0). Most
 // users with single-GPU systems don't need this option.
 //
-// Default: "" (uses default GPU)
+// Default: "" (uses GPU 0)
 //
 // Example:
 //
@@ -90,9 +149,9 @@ func WithMainGPU(gpu string) ModelOption {
 // WithTensorSplit configures tensor distribution across multiple GPUs.
 //
 // Allows manual control of how model layers are distributed across GPUs in
-// multi-GPU setups. The split string format is backend-specific (e.g.
-// "0.7,0.3" for CUDA to use 70% on GPU 0, 30% on GPU 1). Most users should
-// rely on automatic distribution instead.
+// multi-GPU setups. The value is a comma-separated list of non-negative
+// proportions (e.g. "0.7,0.3" for CUDA to use 70% on GPU 0, 30% on GPU 1).
+// Most users should rely on automatic distribution instead.
 //
 // Default: "" (automatic distribution)
 //

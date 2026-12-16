@@ -71,7 +71,7 @@ func main() {
 	ctx, err := model.NewContext(
 		llama.WithContext(*contextLen),
 		llama.WithThreads(runtime.NumCPU()),
-		llama.WithF16Memory(),
+		llama.WithKVCacheType("f16"),
 	)
 	if err != nil {
 		log.Fatalf("Failed to create context: %v", err)

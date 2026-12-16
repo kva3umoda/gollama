@@ -113,7 +113,7 @@ func WithSeed(seed int) GenerateOption {
 //
 // Generation stops immediately when any stop word is produced. Useful for
 // controlling response format (e.g. stopping at newlines) or implementing
-// chat patterns. The stop words themselves are not included in the output.
+// chat patterns. The stop words themselves are trimmed from the returned output.
 //
 // Default: none
 //
@@ -637,5 +637,42 @@ func WithNProbs(n int) GenerateOption {
 func WithIgnoreEOS(ignore bool) GenerateOption {
 	return func(c *generateConfig) {
 		c.ignoreEOS = ignore
+	}
+}
+
+// WithStopTokens specifies token IDs that terminate generation immediately.
+//
+// Unlike WithStopWords, stop tokens are matched before converting the token to
+// text, so they are never included in the output and skipping them avoids
+// decoding them. Combine with Tokenize to obtain token IDs for a model.
+//
+// Default: none
+//
+// Example:
+//
+//	tokens, _ := ctx.Tokenize("<|end|>")
+//	text, err := ctx.Generate("Hello",
+//	    llama.WithStopTokens(tokens...),
+//	)
+func WithStopTokens(tokens ...int32) GenerateOption {
+	return func(c *generateConfig) {
+		c.stopTokens = tokens
+	}
+}
+
+// WithSamplerNoPerf controls whether the sampler collects performance metrics.
+//
+// When enabled, common_sampler skips timing measurements. This is separate from
+// the context-level WithContextNoPerf option and completes "no perf" mode for
+// generation.
+//
+// Default: false (sampler timings enabled)
+//
+// Example:
+//
+//	text, err := ctx.Generate("Hello", llama.WithSamplerNoPerf(true))
+func WithSamplerNoPerf(enabled bool) GenerateOption {
+	return func(c *generateConfig) {
+		c.samplerNoPerf = enabled
 	}
 }
