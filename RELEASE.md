@@ -256,13 +256,10 @@ runtime dependencies, and cache builds for their specific configuration.
 
 ## Versioning convention
 
-Tags follow the format `llama.cpp-{upstream-tag}` to clearly indicate compatibility:
-
-- `llama.cpp-b6603` - Compatible with llama.cpp tag b6603
-- `llama.cpp-b6580` - Compatible with llama.cpp tag b6580
-
-This makes it easy for consumers to choose compatible versions, understand which llama.cpp features
-are available, and track upstream development without confusion.
+This fork uses independent semantic versioning for releases (for example `v0.2.0`). Release tags
+are not tied to upstream gollama versions and do not use `-patch.N` suffixes. Each release notes
+the vendored llama.cpp revision (for example `b13327`) so consumers can see engine compatibility
+from the release page and module version.
 
 ## Testing checklist
 

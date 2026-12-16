@@ -1,21 +1,22 @@
 # gollama：用 Go 本地运行大模型
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/godeps/gollama.svg)](https://pkg.go.dev/github.com/godeps/gollama)
+[![Go Reference](https://pkg.go.dev/badge/github.com/kva3umoda/gollama.svg)](https://pkg.go.dev/github.com/kva3umoda/gollama)
 
 这是 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的 Go 绑定，支持本地运行大语言模型并使用 GPU
 加速。库已用于生产环境，支持线程安全的并发推理与完整的测试覆盖。你可以用一个干净、地道的 Go
 API 将 LLM 推理集成进应用。
 
-本项目是 [go-skynet/go-llama.cpp](https://github.com/go-skynet/go-llama.cpp) 的活跃分支（原项目自
-2023 年 10 月以来基本停止维护）。目标是持续跟进 llama.cpp 的更新，同时为 Go 开发者提供更轻量、
-更高性能的替代方案，避免使用诸如 PyTorch/vLLM 之类的重量级 Python 栈。
+本项目是 [gollama](https://github.com/godeps/gollama) 的独立维护分支（gollama 源自
+[go-skynet/go-llama.cpp](https://github.com/go-skynet/go-llama.cpp)）。本分支直接跟进
+[llama.cpp](https://github.com/ggml-org/llama.cpp) 的更新，并使用独立的语义化版本号（例如
+`v0.2.0`），不再沿用上游 gollama 版本号或 `-patch.N` 后缀。
 
 **文档**：
 
 - **快速上手**：[安装指南](docs/getting-started.md) | [API 指南](docs/api-guide.md) |
   [构建选项](docs/building.md)
 - **迁移**：[v1 到 v2 迁移指南](MIGRATION.md)
-- **API 参考**：[pkg.go.dev](https://pkg.go.dev/github.com/godeps/gollama)
+- **API 参考**：[pkg.go.dev](https://pkg.go.dev/github.com/kva3umoda/gollama)
 - **示例**：[examples/](examples/) 包含聊天、流式输出、向量、投机解码等示例
 - **上游**：[llama.cpp](https://github.com/ggml-org/llama.cpp) 模型格式与引擎细节
 - **英文版**：[README.md](README.md)
@@ -24,7 +25,7 @@ API 将 LLM 推理集成进应用。
 
 ```bash
 # 克隆
-git clone https://github.com/godeps/gollama
+git clone https://github.com/kva3umoda/gollama
 cd gollama
 
 # 下载测试模型
@@ -65,7 +66,7 @@ package main
 import (
     "context"
     "fmt"
-    llama "github.com/godeps/gollama"
+    llama "github.com/kva3umoda/gollama"
 )
 
 func main() {

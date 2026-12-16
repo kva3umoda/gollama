@@ -1,23 +1,24 @@
 # gollama: Run LLMs locally with Go
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/godeps/gollama.svg)](https://pkg.go.dev/github.com/godeps/gollama)
+[![Go Reference](https://pkg.go.dev/badge/github.com/kva3umoda/gollama.svg)](https://pkg.go.dev/github.com/kva3umoda/gollama)
 
 Go bindings for [llama.cpp](https://github.com/ggml-org/llama.cpp), enabling you to run large
 language models locally with GPU acceleration. Production-ready library with thread-safe concurrent
 inference and comprehensive test coverage. Integrate LLM inference directly into Go applications
 with a clean, idiomatic API.
 
-This is an active fork of [go-skynet/go-llama.cpp](https://github.com/go-skynet/go-llama.cpp),
-which hasn't been maintained since October 2023. The goal is keeping Go developers up-to-date with
-llama.cpp whilst offering a lighter, more performant alternative to Python-based ML stacks like
-PyTorch and/or vLLM.
+This repository is an independently maintained fork of
+[gollama](https://github.com/godeps/gollama) (which itself descends from
+[go-skynet/go-llama.cpp](https://github.com/go-skynet/go-llama.cpp)). The fork tracks
+[llama.cpp](https://github.com/ggml-org/llama.cpp) directly and uses its own semantic versioning
+(tags such as `v0.2.0`), independent of upstream gollama versions or `-patch.N` suffixes.
 
 **Documentation**:
 
 - **Getting started**: [Installation guide](docs/getting-started.md) |
   [API guide](docs/api-guide.md) | [Build options](docs/building.md)
 - **Migration**: [v1 to v2 migration guide](MIGRATION.md) for upgrading from the old API
-- **API reference**: [pkg.go.dev](https://pkg.go.dev/github.com/godeps/gollama) (complete godoc
+- **API reference**: [pkg.go.dev](https://pkg.go.dev/github.com/kva3umoda/gollama) (complete godoc
   with examples)
 - **Examples**: [Working code examples](examples/) for chat, streaming, embeddings, speculative
   decoding
@@ -89,7 +90,7 @@ package main
 import (
     "context"
     "fmt"
-    llama "github.com/godeps/gollama"
+    llama "github.com/kva3umoda/gollama"
 )
 
 func main() {

@@ -18,7 +18,7 @@ That's it - we'll handle everything else through containers to avoid dependency 
 Clone the repository:
 
 ```bash
-git clone https://github.com/godeps/gollama
+git clone https://github.com/kva3umoda/gollama
 cd gollama
 ```
 
@@ -164,7 +164,7 @@ Now that the library works, here's how to integrate it into your Go application:
 1. **Import the package** in your Go code:
 
    ```go
-   import llama "github.com/godeps/gollama"
+   import llama "github.com/kva3umoda/gollama"
    ```
 
 2. **Use the Model/Context API pattern**:
