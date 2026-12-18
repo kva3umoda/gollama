@@ -413,7 +413,7 @@ result, _ := targetCtx.GenerateWithDraft(
     "Write a story about",
     draftCtx,
     llama.WithMaxTokens(500),
-    llama.WithDraftTokens(16), // Draft 16 tokens ahead
+    llama.WithDraftTokens(5), // Draft up to 5 tokens ahead (valid: 1-16)
 )
 
 fmt.Println(result)
@@ -425,6 +425,11 @@ fmt.Println(result)
 - Models share similar vocabularies
 - Generating many tokens (speedup compounds)
 - Draft model runs on CPU, target on GPU
+
+The default is 5 draft tokens per step; valid values for `WithDraftTokens` are 1-16. Target and
+draft contexts must be distinct, and the draft context needs enough context space for the prompt
+plus the planned generation. See [speculative-decoding.md](speculative-decoding.md) for the model
+compatibility rules, validation limits and benchmark stand.
 
 ### Multi-context usage
 

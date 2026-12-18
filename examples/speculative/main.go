@@ -44,7 +44,7 @@ func main() {
 		context     = flag.Int("c", 2048, "context size")
 		gpuLayers   = flag.Int("ngl", -1, "number of GPU layers (-1 for all)")
 		temp        = flag.Float64("temp", 0.7, "temperature for sampling")
-		draftTokens = flag.Int("draft-tokens", 16, "number of draft tokens per iteration")
+		draftTokens = flag.Int("draft-tokens", 5, "number of draft tokens per iteration (1-16)")
 		debug       = flag.Bool("debug", false, "enable debug output")
 	)
 	flag.Parse()

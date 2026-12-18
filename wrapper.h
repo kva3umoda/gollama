@@ -46,6 +46,7 @@ typedef struct {
     const char** stop_words;
     int stop_words_count;
     int n_draft;           // For speculative sampling
+    bool speculative_ngram; // Self-speculative n-gram mode (no draft context)
     bool debug;
     uintptr_t callback_handle; // Handle to Go callback
     bool enable_prefix_caching; // Enable KV cache reuse for matching prefixes
@@ -118,6 +119,17 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
 char* llama_wrapper_generate_draft(void* ctx_target, void* ctx_draft, llama_wrapper_generate_params params);
 char* llama_wrapper_generate_draft_with_tokens(void* ctx_target, void* ctx_draft, const int* tokens, int n_tokens, int target_prefix_len, int draft_prefix_len, llama_wrapper_generate_params params);
 
+// Statistics from the most recent speculative generation on ctx_target
+typedef struct {
+    int prompt_tokens;
+    int generated_tokens;
+    int drafted_tokens;
+    int accepted_tokens;
+    int draft_rounds;
+} llama_wrapper_spec_stats;
+
+void llama_wrapper_get_last_spec_stats(void* ctx, llama_wrapper_spec_stats* stats);
+
 // Tokenization
 int llama_wrapper_tokenize(void* ctx, const char* text, int* tokens, int max_tokens);
 
@@ -145,6 +157,7 @@ int llama_wrapper_embeddings_batch(void* ctx, const char** texts, int n_texts, f
 void llama_wrapper_free_result(char* result);
 const char* llama_wrapper_last_error();
 int llama_wrapper_get_cached_token_count(void* ctx);
+void llama_wrapper_clear_cached_tokens(void* ctx);
 
 // Get model's native maximum context length
 int llama_wrapper_get_model_context_length(void* model);

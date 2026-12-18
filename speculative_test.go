@@ -1,987 +1,848 @@
 package llama_test
 
 import (
+	"fmt"
 	"os"
+	"strings"
+	"sync"
+	"testing"
 
-	"github.com/kva3umoda/gollama"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	llama "github.com/kva3umoda/gollama"
 )
 
-// Speculative Sampling Test Suite
+// Speculative decoding integration tests.
 //
-// Tests for GenerateWithDraft and GenerateWithDraftStream methods, covering:
-// - Valid speculative generation with target and draft models
-// - Draft token configuration and defaults
-// - Model state validation (closed models)
-// - Sampling parameters in speculative mode
-// - Streaming with callbacks
-// - Position tracking and accepted token handling
-// - Error conditions and edge cases
+// They are env-gated and skip without weights:
+//   GOLLAMA_TARGET_MODEL - target model path (falls back to TEST_CHAT_MODEL)
+//   GOLLAMA_DRAFT_MODEL  - draft model path (falls back to the target model)
+//   GOLLAMA_INCOMPATIBLE_DRAFT_MODEL - optional model with a different vocab
+//                                      (falls back to TEST_EMBEDDING_MODEL)
 
-var _ = Describe("Context.GenerateWithDraft", func() {
-	var (
-		modelPath   string
-		targetModel *llama.Model
-		draftModel  *llama.Model
-		targetCtx   *llama.Context
-		draftCtx    *llama.Context
-		testPrompt  = "The capital of France is"
-	)
+type specPair struct {
+	modelPath string
+	draftPath string
+	target    *llama.Model
+	draft     *llama.Model
+}
 
-	BeforeEach(func() {
-		modelPath = os.Getenv("TEST_CHAT_MODEL")
-		if modelPath == "" {
-			Skip("TEST_CHAT_MODEL not set - skipping integration test")
-		}
-		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
-	})
+func loadSpecModels(t *testing.T) *specPair {
+	t.Helper()
 
-	AfterEach(func() {
-		if draftCtx != nil {
-			draftCtx.Close()
-			draftCtx = nil
-		}
-		if targetCtx != nil {
-			targetCtx.Close()
-			targetCtx = nil
-		}
-		if draftModel != nil {
-			draftModel.Close()
-			draftModel = nil
-		}
-		if targetModel != nil {
-			targetModel.Close()
-			targetModel = nil
-		}
-	})
+	targetPath := os.Getenv("GOLLAMA_TARGET_MODEL")
+	if targetPath == "" {
+		targetPath = os.Getenv("TEST_CHAT_MODEL")
+	}
+	if targetPath == "" {
+		t.Skip("GOLLAMA_TARGET_MODEL / TEST_CHAT_MODEL not set - skipping speculative integration test")
+	}
 
-	Context("with valid target and draft contexts", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(targetModel).NotTo(BeNil())
+	draftPath := os.Getenv("GOLLAMA_DRAFT_MODEL")
+	if draftPath == "" {
+		draftPath = targetPath
+	}
 
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
+	target, err := llama.LoadModel(targetPath, llama.WithGPULayers(-1))
+	if err != nil {
+		t.Fatalf("load target model: %v", err)
+	}
+	t.Cleanup(func() { target.Close() })
+
+	draft, err := llama.LoadModel(draftPath, llama.WithGPULayers(-1))
+	if err != nil {
+		t.Fatalf("load draft model: %v", err)
+	}
+	t.Cleanup(func() { draft.Close() })
+
+	return &specPair{
+		modelPath: targetPath,
+		draftPath: draftPath,
+		target:    target,
+		draft:     draft,
+	}
+}
+
+func (p *specPair) newContexts(t *testing.T, targetOpts, draftOpts []llama.ContextOption) (*llama.Context, *llama.Context) {
+	t.Helper()
+
+	tOpts := []llama.ContextOption{
+		llama.WithContext(512),
+		llama.WithBatch(64),
+		llama.WithThreads(4),
+	}
+	tOpts = append(tOpts, targetOpts...)
+	targetCtx, err := p.target.NewContext(tOpts...)
+	if err != nil {
+		t.Fatalf("create target context: %v", err)
+	}
+	t.Cleanup(func() { targetCtx.Close() })
+
+	dOpts := []llama.ContextOption{
+		llama.WithContext(512),
+		llama.WithBatch(64),
+		llama.WithThreads(4),
+	}
+	dOpts = append(dOpts, draftOpts...)
+	draftCtx, err := p.draft.NewContext(dOpts...)
+	if err != nil {
+		t.Fatalf("create draft context: %v", err)
+	}
+	t.Cleanup(func() { draftCtx.Close() })
+
+	return targetCtx, draftCtx
+}
+
+func (p *specPair) newReferenceContext(t *testing.T, opts ...llama.ContextOption) *llama.Context {
+	t.Helper()
+
+	base := []llama.ContextOption{
+		llama.WithContext(512),
+		llama.WithBatch(64),
+		llama.WithThreads(4),
+		llama.WithPrefixCaching(false),
+	}
+	base = append(base, opts...)
+	ctx, err := p.target.NewContext(base...)
+	if err != nil {
+		t.Fatalf("create reference context: %v", err)
+	}
+	t.Cleanup(func() { ctx.Close() })
+	return ctx
+}
+
+func generateOK(t *testing.T, ctx *llama.Context, prompt string, opts ...llama.GenerateOption) string {
+	t.Helper()
+	result, err := ctx.Generate(prompt, opts...)
+	if err != nil {
+		t.Fatalf("Generate(%q): %v", prompt, err)
+	}
+	return result
+}
+
+func generateDraftOK(t *testing.T, target, draft *llama.Context, prompt string, opts ...llama.GenerateOption) string {
+	t.Helper()
+	result, err := target.GenerateWithDraft(prompt, draft, opts...)
+	if err != nil {
+		t.Fatalf("GenerateWithDraft(%q): %v", prompt, err)
+	}
+	return result
+}
+
+func checkSpecStats(t *testing.T, ctx *llama.Context, prompt string, maxDraftPerRound int) {
+	t.Helper()
+
+	stats, err := ctx.SpeculativeStats()
+	if err != nil {
+		t.Fatalf("SpeculativeStats: %v", err)
+	}
+	if stats.PromptTokens <= 0 {
+		t.Fatalf("expected positive PromptTokens, got %+v", stats)
+	}
+	if stats.AcceptedTokens > stats.DraftedTokens {
+		t.Fatalf("accepted %d > drafted %d", stats.AcceptedTokens, stats.DraftedTokens)
+	}
+	if stats.DraftedTokens > 0 && stats.DraftRounds <= 0 {
+		t.Fatalf("drafted tokens without rounds: %+v", stats)
+	}
+	if maxDraftPerRound > 0 && stats.DraftedTokens > maxDraftPerRound*stats.DraftRounds {
+		t.Fatalf("drafted %d tokens in %d rounds, per-round cap is %d: %+v",
+			stats.DraftedTokens, stats.DraftRounds, maxDraftPerRound, stats)
+	}
+	if rate := stats.AcceptanceRate(); rate < 0 || rate > 1 {
+		t.Fatalf("acceptance rate out of range: %v (%+v)", rate, stats)
+	}
+}
+
+func TestSpeculativeGreedyMatchesGenerate(t *testing.T) {
+	pair := loadSpecModels(t)
+	refCtx := pair.newReferenceContext(t)
+	targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+
+	prompts := []string{
+		"The capital of France is",
+		"Count from one: 1, 2,",
+	}
+
+	for _, prompt := range prompts {
+		t.Run(fmt.Sprintf("prompt=%q", prompt), func(t *testing.T) {
+			const maxTokens = 12
+
+			expected := generateOK(t, refCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(targetCtx).NotTo(BeNil())
 
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(draftModel).NotTo(BeNil())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
+			base := generateOK(t, targetCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(draftCtx).NotTo(BeNil())
-		})
+			if base != expected {
+				t.Fatalf("normal Generate mismatch:\ngot  %q\nwant %q", base, expected)
+			}
 
-		It("should perform speculative generation successfully", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithTemperature(0.7),
+			spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
+				llama.WithDraftTokens(5),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
+			if spec != expected {
+				t.Fatalf("speculative Generate mismatch:\ngot  %q\nwant %q", spec, expected)
+			}
+			checkSpecStats(t, targetCtx, prompt, 5)
 
-		It("should return generated text", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(30),
+			// Full prefix cache hit on both contexts.
+			specRepeat := generateDraftOK(t, targetCtx, draftCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
+				llama.WithDraftTokens(5),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).To(BeAssignableToTypeOf(""))
-			Expect(len(response)).To(BeNumerically(">", 0))
-		})
+			if specRepeat != expected {
+				t.Fatalf("repeated speculative Generate mismatch:\ngot  %q\nwant %q", specRepeat, expected)
+			}
 
-		It("should use draft context for speculation", Label("integration"), func() {
-			// Verify speculative generation completes without draft context errors
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(16),
+			// Normal Generate must still work after speculative calls updated both KV caches.
+			baseAgain := generateOK(t, targetCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
+			if baseAgain != expected {
+				t.Fatalf("normal Generate after speculative mismatch:\ngot  %q\nwant %q", baseAgain, expected)
+			}
 
-		It("should verify with target context", Label("integration"), func() {
-			// Speculative sampling uses target context for verification
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
+			// Partial prefix reuse with an extended prompt.
+			extended := prompt + " and the next part is"
+			expectedExtended := generateOK(t, refCtx, extended,
+				llama.WithMaxTokens(8),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should produce coherent output", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(100),
-				llama.WithTemperature(0.7),
+			specExtended := generateDraftOK(t, targetCtx, draftCtx, extended,
+				llama.WithMaxTokens(8),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
+				llama.WithDraftTokens(5),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			// Verify output is non-empty and contains reasonable text
-			Expect(len(response)).To(BeNumerically(">", 0))
-		})
-	})
-
-	Context("with draft token configuration", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
+			if specExtended != expectedExtended {
+				t.Fatalf("extended prompt speculative mismatch:\ngot  %q\nwant %q", specExtended, expectedExtended)
+			}
+			baseExtended := generateOK(t, targetCtx, extended,
+				llama.WithMaxTokens(8),
+				llama.WithTemperature(0),
+				llama.WithSeed(42),
 			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should apply WithDraftTokens option", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(8),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should use default 16 draft tokens when not specified", Label("integration"), func() {
-			// Default behaviour without WithDraftTokens
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should accept draft_tokens=1", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(30),
-				llama.WithDraftTokens(1),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should accept draft_tokens=64", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(64),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should use 16 if draft_tokens≤0", Label("integration"), func() {
-			// C++ defaults to 16 if draft_tokens ≤ 0
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(0),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-	})
-
-	Context("with same model as target and draft", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Use same model for both target and draft
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should work with same model for both", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should complete generation without errors", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(16),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should produce valid output", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(len(response)).To(BeNumerically(">", 0))
-		})
-	})
-
-	Context("when draft context is closed", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Close draft context before generation
-			draftCtx.Close()
-		})
-
-		It("should return 'context is closed' error", Label("integration"), func() {
-			_, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(Equal("context is closed"))
-		})
-
-		It("should fail before generation starts", Label("integration"), func() {
-			_, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).To(HaveOccurred())
-			// Error should occur immediately, not after partial generation
-			Expect(err.Error()).To(Equal("context is closed"))
-		})
-
-		It("should not crash or panic", Label("integration"), func() {
-			Expect(func() {
-				_, _ = targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-					llama.WithMaxTokens(50),
-				)
-			}).NotTo(Panic())
-		})
-	})
-
-	Context("when target context is closed", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Close target context before generation
-			targetCtx.Close()
-		})
-
-		It("should return 'context is closed' error", Label("integration"), func() {
-			_, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(Equal("context is closed"))
-		})
-
-		It("should fail before generation starts", Label("integration"), func() {
-			_, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(Equal("context is closed"))
-		})
-	})
-
-	Context("with sampling parameters", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should apply temperature to target model sampling", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithTemperature(0.5),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should apply top_p and top_k", Label("integration"), func() {
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithTopP(0.9),
-				llama.WithTopK(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should use WithSeed for deterministic speculative generation", Label("integration"), func() {
-			// Generate twice with same seed
-			response1, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithSeed(12345),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			response2, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithSeed(12345),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Should produce identical output with same seed
-			Expect(response1).To(Equal(response2))
-		})
-	})
-
-	Context("with speculative parameters", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should use p_min=0.75 (hardcoded)", Label("integration"), func() {
-			// p_min is hardcoded to 0.75 in C++ layer
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should generate draft tokens per iteration", Label("integration"), func() {
-			// Verify draft token generation happens
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(16),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should accept/reject tokens based on target model", Label("integration"), func() {
-			// Speculative sampling accepts/rejects draft tokens via target model
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(16),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-	})
-
-	Context("when speculative initialisation fails", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should return error containing 'Failed to initialize speculative sampling'", Label("integration"), func() {
-			// This tests error message format; actual init failure is hard to trigger
-			// but would come from C++ layer with this message
-			_, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			// In normal operation, this should succeed
-			// Error case would occur with invalid model configuration
-			if err != nil {
-				Expect(err.Error()).To(ContainSubstring("Failed to initialize speculative sampling"))
+			if baseExtended != expectedExtended {
+				t.Fatalf("extended prompt normal after speculative mismatch:\ngot  %q\nwant %q", baseExtended, expectedExtended)
 			}
 		})
+	}
 
-		It("should handle tokenisation failures", Label("integration"), func() {
-			// Empty prompt should trigger tokenisation failure
-			_, err := targetCtx.GenerateWithDraft("", draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			if err != nil {
-				Expect(err.Error()).To(ContainSubstring("Failed to tokenize prompt"))
-			}
-		})
+	t.Run("speculative after target-only prefix cache", func(t *testing.T) {
+		prompt := "Once upon a time"
+		expected := generateOK(t, refCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+		)
+		// Update only the target context cache, leaving the draft cache stale.
+		if got := generateOK(t, targetCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+		); got != expected {
+			t.Fatalf("normal Generate mismatch:\ngot  %q\nwant %q", got, expected)
+		}
+		got := generateDraftOK(t, targetCtx, draftCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if got != expected {
+			t.Fatalf("speculative after target-only cache mismatch:\ngot  %q\nwant %q", got, expected)
+		}
 	})
 
-	Context("with prompt validation", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
+	t.Run("GenerateWithTokens resets prefix cache", func(t *testing.T) {
+		prompt := "The capital of France is"
+		expected := generateOK(t, refCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+		)
+		tokens, err := targetCtx.Tokenize("Once upon a time")
+		if err != nil {
+			t.Fatalf("Tokenize: %v", err)
+		}
+		if _, err := targetCtx.GenerateWithTokens(tokens,
+			llama.WithMaxTokens(4),
+			llama.WithTemperature(0),
+		); err != nil {
+			t.Fatalf("GenerateWithTokens: %v", err)
+		}
+		got := generateOK(t, targetCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+		)
+		if got != expected {
+			t.Fatalf("Generate after GenerateWithTokens mismatch:\ngot  %q\nwant %q", got, expected)
+		}
+	})
 
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(128), // Small context for testing
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
+	t.Run("prefix caching disabled", func(t *testing.T) {
+		noCacheTarget, noCacheDraft := pair.newContexts(t,
+			[]llama.ContextOption{llama.WithPrefixCaching(false)},
+			[]llama.ContextOption{llama.WithPrefixCaching(false)},
+		)
+		prompt := "The capital of France is"
+		expected := generateOK(t, refCtx, prompt,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+		)
+		spec := generateDraftOK(t, noCacheTarget, noCacheDraft, prompt,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if spec != expected {
+			t.Fatalf("no-cache speculative mismatch:\ngot  %q\nwant %q", spec, expected)
+		}
+		base := generateOK(t, noCacheTarget, prompt,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+		)
+		if base != expected {
+			t.Fatalf("no-cache normal after speculative mismatch:\ngot  %q\nwant %q", base, expected)
+		}
+	})
+}
 
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
+func TestSpeculativeStopWordsTokensAndLimits(t *testing.T) {
+	pair := loadSpecModels(t)
+	refCtx := pair.newReferenceContext(t)
+	targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+	prompt := "The capital of France is"
 
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(128),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should validate prompt on target context", Label("integration"), func() {
-			// Normal prompt should work
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
+	t.Run("stop words", func(t *testing.T) {
+		for _, stop := range []string{".", "France", "also the", "Paris."} {
+			normal := generateOK(t, refCtx, prompt,
 				llama.WithMaxTokens(20),
+				llama.WithTemperature(0),
+				llama.WithStopWords(stop),
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should return error for prompts exceeding context", Label("integration"), func() {
-			// Create very long prompt to exceed small context
-			longPrompt := ""
-			for i := 0; i < 200; i++ {
-				longPrompt += "This is a very long prompt that will exceed the context size. "
+			spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+				llama.WithMaxTokens(20),
+				llama.WithTemperature(0),
+				llama.WithStopWords(stop),
+				llama.WithDraftTokens(5),
+			)
+			if spec != normal {
+				t.Fatalf("stop word %q mismatch:\nspec  %q\nwant  %q", stop, spec, normal)
 			}
-
-			_, err := targetCtx.GenerateWithDraft(longPrompt, draftCtx,
-				llama.WithMaxTokens(10),
-			)
-			Expect(err).To(HaveOccurred())
-			// In speculative mode, oversized prompts fail during decode
-			Expect(err.Error()).To(ContainSubstring("Failed to decode prompt"))
-		})
-
-		It("should tokenise prompt before speculative sampling starts", Label("integration"), func() {
-			// Tokenisation happens before speculative loop
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(30),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
+		}
 	})
-})
 
-var _ = Describe("Context.GenerateWithDraftStream", func() {
-	var (
-		modelPath   string
-		targetModel *llama.Model
-		draftModel  *llama.Model
-		targetCtx   *llama.Context
-		draftCtx    *llama.Context
-		testPrompt  = "The capital of France is"
+	t.Run("stop tokens", func(t *testing.T) {
+		for _, text := range []string{" Paris", "."} {
+			tokens, err := targetCtx.Tokenize(text)
+			if err != nil || len(tokens) == 0 {
+				t.Fatalf("Tokenize(%q): tokens=%v err=%v", text, tokens, err)
+			}
+			stop := tokens[0]
+			normal := generateOK(t, refCtx, prompt,
+				llama.WithMaxTokens(20),
+				llama.WithTemperature(0),
+				llama.WithStopTokens(stop),
+			)
+			spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+				llama.WithMaxTokens(20),
+				llama.WithTemperature(0),
+				llama.WithStopTokens(stop),
+				llama.WithDraftTokens(5),
+			)
+			if spec != normal {
+				t.Fatalf("stop token %d mismatch:\nspec  %q\nwant  %q", stop, spec, normal)
+			}
+		}
+	})
+
+	t.Run("max tokens", func(t *testing.T) {
+		for _, maxTokens := range []int{1, 5, 16} {
+			normal := generateOK(t, refCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+			)
+			spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+				llama.WithMaxTokens(maxTokens),
+				llama.WithTemperature(0),
+				llama.WithDraftTokens(5),
+			)
+			if spec != normal {
+				t.Fatalf("max tokens %d mismatch:\nspec  %q\nwant  %q", maxTokens, spec, normal)
+			}
+		}
+	})
+
+	t.Run("single token prompt", func(t *testing.T) {
+		normal := generateOK(t, refCtx, "Hello",
+			llama.WithMaxTokens(5),
+			llama.WithTemperature(0),
+		)
+		spec := generateDraftOK(t, targetCtx, draftCtx, "Hello",
+			llama.WithMaxTokens(5),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if spec != normal {
+			t.Fatalf("single token prompt mismatch:\nspec  %q\nwant  %q", spec, normal)
+		}
+	})
+
+	t.Run("empty prompt", func(t *testing.T) {
+		normal, normalErr := targetCtx.Generate("",
+			llama.WithMaxTokens(5),
+			llama.WithTemperature(0),
+		)
+		spec, specErr := targetCtx.GenerateWithDraft("", draftCtx,
+			llama.WithMaxTokens(5),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if (normalErr != nil) != (specErr != nil) {
+			t.Fatalf("empty prompt error mismatch: normalErr=%v specErr=%v", normalErr, specErr)
+		}
+		if normalErr == nil && normal != spec {
+			t.Fatalf("empty prompt output mismatch: spec=%q normal=%q", spec, normal)
+		}
+	})
+
+	t.Run("prompt too long", func(t *testing.T) {
+		long := strings.Repeat("word ", 600)
+		_, normalErr := targetCtx.Generate(long,
+			llama.WithMaxTokens(5),
+			llama.WithTemperature(0),
+		)
+		_, specErr := targetCtx.GenerateWithDraft(long, draftCtx,
+			llama.WithMaxTokens(5),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if normalErr == nil || specErr == nil {
+			t.Fatalf("expected prompt-too-long errors, normalErr=%v specErr=%v", normalErr, specErr)
+		}
+		if !strings.Contains(normalErr.Error(), "too long") || !strings.Contains(specErr.Error(), "too long") {
+			t.Fatalf("unexpected prompt-too-long errors: normalErr=%v specErr=%v", normalErr, specErr)
+		}
+	})
+}
+
+func TestSpeculativeDraftTokensAndStats(t *testing.T) {
+	pair := loadSpecModels(t)
+	refCtx := pair.newReferenceContext(t)
+	targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+	prompt := "The capital of France is"
+
+	expected := generateOK(t, refCtx, prompt,
+		llama.WithMaxTokens(10),
+		llama.WithTemperature(0),
+		llama.WithSeed(7),
 	)
 
-	BeforeEach(func() {
-		modelPath = os.Getenv("TEST_CHAT_MODEL")
-		if modelPath == "" {
-			Skip("TEST_CHAT_MODEL not set - skipping integration test")
+	for _, n := range []int{1, 4, 8} {
+		spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+			llama.WithSeed(7),
+			llama.WithDraftTokens(n),
+		)
+		if spec != expected {
+			t.Fatalf("draft tokens %d: mismatch\ngot  %q\nwant %q", n, spec, expected)
 		}
-		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
-	})
-
-	AfterEach(func() {
-		if draftCtx != nil {
-			draftCtx.Close()
-			draftCtx = nil
+		stats, err := targetCtx.SpeculativeStats()
+		if err != nil {
+			t.Fatalf("SpeculativeStats: %v", err)
 		}
-		if targetCtx != nil {
-			targetCtx.Close()
-			targetCtx = nil
+		if stats.DraftRounds == 0 || stats.DraftedTokens == 0 {
+			t.Fatalf("draft tokens %d produced no drafts: %+v", n, stats)
 		}
-		if draftModel != nil {
-			draftModel.Close()
-			draftModel = nil
+		checkSpecStats(t, targetCtx, prompt, n)
+	}
+
+	t.Run("default draft tokens", func(t *testing.T) {
+		spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+			llama.WithMaxTokens(12),
+			llama.WithTemperature(0),
+			llama.WithSeed(7),
+		)
+		expectedDefault := generateOK(t, refCtx, prompt,
+			llama.WithMaxTokens(12),
+			llama.WithTemperature(0),
+			llama.WithSeed(7),
+		)
+		if spec != expectedDefault {
+			t.Fatalf("default draft tokens mismatch\ngot  %q\nwant %q", spec, expectedDefault)
 		}
-		if targetModel != nil {
-			targetModel.Close()
-			targetModel = nil
+		stats, err := targetCtx.SpeculativeStats()
+		if err != nil {
+			t.Fatalf("SpeculativeStats: %v", err)
+		}
+		if stats.DraftRounds == 0 || stats.DraftedTokens == 0 {
+			t.Fatalf("default draft tokens produced no drafts: %+v", stats)
+		}
+		checkSpecStats(t, targetCtx, prompt, llama.DefaultDraftTokens)
+	})
+
+	for _, n := range []int{0, -1, 17} {
+		_, err := targetCtx.GenerateWithDraft(prompt, draftCtx,
+			llama.WithMaxTokens(2),
+			llama.WithDraftTokens(n),
+		)
+		if err == nil {
+			t.Fatalf("expected error for draft tokens %d", n)
+		}
+		if !strings.Contains(err.Error(), "invalid draft tokens") {
+			t.Fatalf("unexpected error for draft tokens %d: %v", n, err)
+		}
+	}
+}
+
+func TestSpeculativeSmallBatchAndDraftContext(t *testing.T) {
+	pair := loadSpecModels(t)
+	prompt := "The capital of France is"
+
+	t.Run("draft clamped to batch size", func(t *testing.T) {
+		refCtx := pair.newReferenceContext(t,
+			llama.WithBatch(4),
+		)
+		targetCtx, draftCtx := pair.newContexts(t,
+			[]llama.ContextOption{llama.WithBatch(4)},
+			[]llama.ContextOption{llama.WithBatch(4)},
+		)
+
+		expected := generateOK(t, refCtx, prompt,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+		)
+		spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(8),
+		)
+		if spec != expected {
+			t.Fatalf("small batch mismatch:\ngot  %q\nwant %q", spec, expected)
+		}
+		stats, err := targetCtx.SpeculativeStats()
+		if err != nil {
+			t.Fatalf("SpeculativeStats: %v", err)
+		}
+		if stats.DraftRounds == 0 || stats.PromptTokens <= 0 {
+			t.Fatalf("expected speculative rounds with valid stats, got %+v", stats)
+		}
+		if stats.DraftedTokens > 3*stats.DraftRounds {
+			t.Fatalf("draft not clamped to n_batch-1: %+v", stats)
 		}
 	})
 
-	Context("with streaming callback", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
+	t.Run("smaller draft context", func(t *testing.T) {
+		refCtx := pair.newReferenceContext(t)
+		targetCtx, draftCtx := pair.newContexts(t,
+			nil,
+			[]llama.ContextOption{llama.WithContext(64)},
+		)
 
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should call callback for each accepted token", Label("integration"), func() {
-			tokenCount := 0
-			callback := func(token string) bool {
-				tokenCount++
-				return true
-			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(30),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(tokenCount).To(BeNumerically(">", 0))
-		})
-
-		It("should stream speculative generation results", Label("integration"), func() {
-			var accumulated string
-			callback := func(token string) bool {
-				accumulated += token
-				return true
-			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(accumulated).NotTo(BeEmpty())
-		})
-
-		It("should allow early termination via callback", Label("integration"), func() {
-			tokenCount := 0
-			maxTokens := 5
-			callback := func(token string) bool {
-				tokenCount++
-				return tokenCount < maxTokens
-			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(tokenCount).To(BeNumerically(">=", maxTokens))
-		})
+		expected := generateOK(t, refCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+		)
+		spec := generateDraftOK(t, targetCtx, draftCtx, prompt,
+			llama.WithMaxTokens(8),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if spec != expected {
+			t.Fatalf("smaller draft context mismatch:\ngot  %q\nwant %q", spec, expected)
+		}
 	})
 
-	Context("when callback returns false", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
+	t.Run("draft context too small", func(t *testing.T) {
+		targetCtx, draftCtx := pair.newContexts(t,
+			nil,
+			[]llama.ContextOption{llama.WithContext(32)},
+		)
+		// llama.cpp pads n_ctx to a multiple of 256, so the draft context
+		// below has 256 tokens while the target context has 512.
+		promptForDraft := strings.Repeat("word ", 300)
+		_, err := targetCtx.GenerateWithDraft(promptForDraft, draftCtx,
+			llama.WithMaxTokens(10),
+			llama.WithTemperature(0),
+		)
+		if err == nil {
+			t.Fatal("expected draft context too small error")
+		}
+		if !strings.Contains(err.Error(), "Draft context too small") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
 
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
+func TestSpeculativeStreamingAndCallbacks(t *testing.T) {
+	pair := loadSpecModels(t)
+	targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+	prompt := "The capital of France is"
 
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should stop speculative generation", Label("integration"), func() {
-			callbackCalled := false
-			callback := func(token string) bool {
-				if !callbackCalled {
-					callbackCalled = true
-					return false // Stop immediately
-				}
-				return false
+	for _, stop := range [][]string{nil, {"."}, {"also the"}} {
+		name := "no stop"
+		if len(stop) > 0 {
+			name = "stop=" + stop[0]
+		}
+		t.Run(name, func(t *testing.T) {
+			opts := []llama.GenerateOption{
+				llama.WithMaxTokens(16),
+				llama.WithTemperature(0),
+				llama.WithDraftTokens(5),
+			}
+			if len(stop) > 0 {
+				opts = append(opts, llama.WithStopWords(stop...))
+			}
+			nonStream, err := targetCtx.GenerateWithDraft(prompt, draftCtx, opts...)
+			if err != nil {
+				t.Fatalf("GenerateWithDraft: %v", err)
 			}
 
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(callbackCalled).To(BeTrue())
-		})
-
-		It("should not return error (graceful stop)", Label("integration"), func() {
-			callback := func(token string) bool {
-				return false // Stop on first token
+			var accumulated strings.Builder
+			err = targetCtx.GenerateWithDraftStream(prompt, draftCtx, func(token string) bool {
+				accumulated.WriteString(token)
+				return true
+			}, opts...)
+			if err != nil {
+				t.Fatalf("GenerateWithDraftStream: %v", err)
 			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should have generated partial output", Label("integration"), func() {
-			var accumulated string
-			callback := func(token string) bool {
-				accumulated += token
-				return len(accumulated) < 20 // Stop after ~20 characters
+			if accumulated.String() != nonStream {
+				t.Fatalf("streamed text mismatch:\nstream %q\nnon    %q", accumulated.String(), nonStream)
 			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(100),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(accumulated).NotTo(BeEmpty())
 		})
+	}
+
+	t.Run("callback false stops", func(t *testing.T) {
+		calls := 0
+		err := targetCtx.GenerateWithDraftStream(prompt, draftCtx, func(token string) bool {
+			calls++
+			return false
+		},
+			llama.WithMaxTokens(20),
+			llama.WithTemperature(0),
+			llama.WithDraftTokens(5),
+		)
+		if err != nil {
+			t.Fatalf("GenerateWithDraftStream: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected callback called once, got %d", calls)
+		}
+	})
+}
+
+func TestSpeculativeErrorsAndClosed(t *testing.T) {
+	pair := loadSpecModels(t)
+	prompt := "The capital of France is"
+
+	t.Run("closed draft context", func(t *testing.T) {
+		targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+		if err := draftCtx.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		_, err := targetCtx.GenerateWithDraft(prompt, draftCtx, llama.WithMaxTokens(2))
+		if err == nil || err.Error() != "draft context is closed" {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	})
 
-	Context("with stop words in speculative streaming", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should stop when stop word found in accumulated output", Label("integration"), func() {
-			var accumulated string
-			callback := func(token string) bool {
-				accumulated += token
-				return true
-			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(100),
-				llama.WithStopWords("."),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			// Should stop when encountering period
-		})
-
-		It("should respect stop words with speculative sampling", Label("integration"), func() {
-			tokensSeen := 0
-			callback := func(token string) bool {
-				tokensSeen++
-				return true
-			}
-
-			err := targetCtx.GenerateWithDraftStream("Count: 1, 2, 3", draftCtx, callback,
-				llama.WithMaxTokens(100),
-				llama.WithStopWords("3"),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			// Should have stopped at or before stop word
-			Expect(tokensSeen).To(BeNumerically(">", 0))
-		})
+	t.Run("closed target context", func(t *testing.T) {
+		targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+		if err := targetCtx.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		_, err := targetCtx.GenerateWithDraft(prompt, draftCtx, llama.WithMaxTokens(2))
+		if err == nil || err.Error() != "context is closed" {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	})
 
-	Context("when draft context is closed during streaming", func() {
-		BeforeEach(func() {
-			var err error
-			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			targetCtx, err = targetModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-			Expect(err).NotTo(HaveOccurred())
-
-			draftCtx, err = draftModel.NewContext(
-				llama.WithContext(2048),
-				llama.WithThreads(4),
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Close draft context before streaming
-			draftCtx.Close()
-		})
-
-		It("should return 'context is closed' error", Label("integration"), func() {
-			callback := func(token string) bool {
-				return true
-			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(Equal("context is closed"))
-		})
-
-		It("should not call callback after error", Label("integration"), func() {
-			callbackCalled := false
-			callback := func(token string) bool {
-				callbackCalled = true
-				return true
-			}
-
-			err := targetCtx.GenerateWithDraftStream(testPrompt, draftCtx, callback,
-				llama.WithMaxTokens(50),
-			)
-			Expect(err).To(HaveOccurred())
-			Expect(callbackCalled).To(BeFalse())
-		})
+	t.Run("nil and same context", func(t *testing.T) {
+		targetCtx, _ := pair.newContexts(t, nil, nil)
+		if _, err := targetCtx.GenerateWithDraft(prompt, nil, llama.WithMaxTokens(2)); err == nil {
+			t.Fatal("expected nil draft error")
+		}
+		if _, err := targetCtx.GenerateWithDraft(prompt, targetCtx, llama.WithMaxTokens(2)); err == nil {
+			t.Fatal("expected same-context error")
+		}
 	})
-})
 
-var _ = Describe("Speculative Sampling Edge Cases", func() {
-	var (
-		modelPath   string
-		targetModel *llama.Model
-		targetCtx   *llama.Context
-		draftModel  *llama.Model
-		draftCtx    *llama.Context
-		testPrompt  = "The capital of France is"
+	t.Run("closed models", func(t *testing.T) {
+		models := loadSpecModels(t)
+		targetCtx, draftCtx := models.newContexts(t, nil, nil)
+		if err := models.draft.Close(); err != nil {
+			t.Fatalf("Close draft model: %v", err)
+		}
+		if _, err := targetCtx.GenerateWithDraft(prompt, draftCtx, llama.WithMaxTokens(2)); err == nil || err.Error() != "draft model is closed" {
+			t.Fatalf("unexpected draft model closed error: %v", err)
+		}
+		if err := models.target.Close(); err != nil {
+			t.Fatalf("Close target model: %v", err)
+		}
+		if _, err := targetCtx.GenerateWithDraft(prompt, draftCtx, llama.WithMaxTokens(2)); err == nil || err.Error() != "model is closed" {
+			t.Fatalf("unexpected target model closed error: %v", err)
+		}
+	})
+
+	t.Run("incompatible draft model", func(t *testing.T) {
+		incompatible := os.Getenv("GOLLAMA_INCOMPATIBLE_DRAFT_MODEL")
+		if incompatible == "" {
+			incompatible = os.Getenv("TEST_EMBEDDING_MODEL")
+		}
+		if incompatible == "" {
+			t.Skip("GOLLAMA_INCOMPATIBLE_DRAFT_MODEL / TEST_EMBEDDING_MODEL not set")
+		}
+		incompatibleModel, err := llama.LoadModel(incompatible, llama.WithGPULayers(-1))
+		if err != nil {
+			t.Fatalf("load incompatible model: %v", err)
+		}
+		defer incompatibleModel.Close()
+		incompatibleCtx, err := incompatibleModel.NewContext(
+			llama.WithContext(512),
+			llama.WithBatch(64),
+			llama.WithThreads(4),
+		)
+		if err != nil {
+			t.Fatalf("create incompatible context: %v", err)
+		}
+		defer incompatibleCtx.Close()
+
+		targetCtx, _ := pair.newContexts(t, nil, nil)
+		_, err = targetCtx.GenerateWithDraft(prompt, incompatibleCtx,
+			llama.WithMaxTokens(2),
+			llama.WithTemperature(0),
+		)
+		if err == nil {
+			t.Fatal("expected incompatible vocab error")
+		}
+		if !strings.Contains(err.Error(), "incompatible vocabularies") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestSpeculativeConcurrentSerialization(t *testing.T) {
+	pair := loadSpecModels(t)
+	refCtx := pair.newReferenceContext(t)
+	targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+	prompt := "The capital of France is"
+
+	expected := generateOK(t, refCtx, prompt,
+		llama.WithMaxTokens(6),
+		llama.WithTemperature(0),
+		llama.WithSeed(11),
 	)
 
-	BeforeEach(func() {
-		modelPath = os.Getenv("TEST_CHAT_MODEL")
-		if modelPath == "" {
-			Skip("TEST_CHAT_MODEL not set - skipping integration test")
-		}
-		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	results := make(chan string, workers)
 
-		var err error
-		targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-		Expect(err).NotTo(HaveOccurred())
-
-		targetCtx, err = targetModel.NewContext(
-			llama.WithContext(2048),
-			llama.WithThreads(4),
-		)
-		Expect(err).NotTo(HaveOccurred())
-
-		draftModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
-		Expect(err).NotTo(HaveOccurred())
-
-		draftCtx, err = draftModel.NewContext(
-			llama.WithContext(2048),
-			llama.WithThreads(4),
-		)
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	AfterEach(func() {
-		if draftCtx != nil {
-			draftCtx.Close()
-		}
-		if targetCtx != nil {
-			targetCtx.Close()
-		}
-		if draftModel != nil {
-			draftModel.Close()
-		}
-		if targetModel != nil {
-			targetModel.Close()
-		}
-	})
-
-	Context("with position tracking", func() {
-		It("should increment position by accepted tokens only", Label("integration"), func() {
-			// This tests the fix for position tracking bug
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(16),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-			// If position tracking was broken, generation would hang or fail
-		})
-
-		It("should not increment by draft token count", Label("integration"), func() {
-			// Position should only advance by accepted tokens, not all draft tokens
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(32), // Large draft count
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-
-		It("should maintain correct position through multiple iterations", Label("integration"), func() {
-			// Multiple speculative iterations should maintain correct position
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(100),
-				llama.WithDraftTokens(16),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-	})
-
-	Context("with decode failures", func() {
-		It("should handle target decode failures gracefully", Label("integration"), func() {
-			// Normal operation should succeed
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			// Decode failures would result in error or early termination
-			if err != nil {
-				Expect(err.Error()).To(ContainSubstring("decode failed"))
-			} else {
-				Expect(response).NotTo(BeEmpty())
-			}
-		})
-
-		It("should output 'target decode failed, stopping' to debug", Label("integration"), func() {
-			// With WithDebug(), decode failures output to stderr
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithDebug(),
-			)
-			// In normal operation this should succeed
-			// Decode failure would terminate generation
-			if err != nil {
-				Expect(err.Error()).To(ContainSubstring("decode failed"))
-			} else {
-				Expect(response).NotTo(BeEmpty())
-			}
-		})
-
-		It("should return error with details", Label("integration"), func() {
-			// Decode failures should return descriptive errors
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := targetCtx.GenerateWithDraft(prompt, draftCtx,
+				llama.WithMaxTokens(6),
+				llama.WithTemperature(0),
+				llama.WithSeed(11),
+				llama.WithDraftTokens(5),
 			)
 			if err != nil {
-				// Error should contain useful information
-				Expect(err.Error()).NotTo(BeEmpty())
-			} else {
-				Expect(response).NotTo(BeEmpty())
+				errs <- err
+				return
 			}
-		})
-	})
+			results <- result
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(results)
 
-	Context("with sampler errors", func() {
-		It("should return error when sampler init fails", Label("integration"), func() {
-			// Normal configuration should succeed
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-			)
-			// Sampler init failure would return specific error
-			if err != nil {
-				Expect(err.Error()).To(ContainSubstring("Failed to initialize sampler"))
-			} else {
-				Expect(response).NotTo(BeEmpty())
-			}
-		})
+	for err := range errs {
+		t.Fatalf("concurrent GenerateWithDraft: %v", err)
+	}
+	count := 0
+	for result := range results {
+		count++
+		if result != expected {
+			t.Fatalf("concurrent result mismatch:\ngot  %q\nwant %q", result, expected)
+		}
+	}
+	if count != workers {
+		t.Fatalf("expected %d results, got %d", workers, count)
+	}
+}
 
-		It("should handle sampling failures during generation", Label("integration"), func() {
-			// Sampling should work correctly in normal operation
-			response, err := targetCtx.GenerateWithDraft(testPrompt, draftCtx,
-				llama.WithMaxTokens(50),
-				llama.WithTemperature(0.8),
-				llama.WithTopP(0.95),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(response).NotTo(BeEmpty())
-		})
-	})
-})
+func TestSpeculativeStochasticDeterminism(t *testing.T) {
+	pair := loadSpecModels(t)
+	targetCtx, draftCtx := pair.newContexts(t, nil, nil)
+	prompt := "The capital of France is"
+
+	first := generateDraftOK(t, targetCtx, draftCtx, prompt,
+		llama.WithMaxTokens(10),
+		llama.WithTemperature(0.7),
+		llama.WithSeed(12345),
+		llama.WithDraftTokens(5),
+	)
+	second := generateDraftOK(t, targetCtx, draftCtx, prompt,
+		llama.WithMaxTokens(10),
+		llama.WithTemperature(0.7),
+		llama.WithSeed(12345),
+		llama.WithDraftTokens(5),
+	)
+	if first == "" {
+		t.Fatal("expected non-empty stochastic output")
+	}
+	if first != second {
+		t.Fatalf("same seed produced different output:\nfirst  %q\nsecond %q", first, second)
+	}
+	checkSpecStats(t, targetCtx, prompt, 5)
+}
+
+func TestSpeculativeNgramSelfDraft(t *testing.T) {
+	pair := loadSpecModels(t)
+	refCtx := pair.newReferenceContext(t)
+	targetCtx := pair.newReferenceContext(t)
+	prompt := "Repeat exactly: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu. " +
+		"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu. alpha"
+
+	expected := generateOK(t, refCtx, prompt,
+		llama.WithMaxTokens(20),
+		llama.WithTemperature(0),
+	)
+	result, err := targetCtx.GenerateWithDraft(prompt, nil,
+		llama.WithSpeculativeNgram(),
+		llama.WithMaxTokens(20),
+		llama.WithTemperature(0),
+		llama.WithDraftTokens(5),
+	)
+	if err != nil {
+		t.Fatalf("GenerateWithDraft ngram: %v", err)
+	}
+	if result != expected {
+		t.Fatalf("ngram speculative output mismatch:\ngot  %q\nwant %q", result, expected)
+	}
+	checkSpecStats(t, targetCtx, prompt, 5)
+	if stats, err := targetCtx.SpeculativeStats(); err == nil && stats.DraftRounds == 0 {
+		t.Log("ngram draft found no repeated pattern for this model/tokenizer")
+	}
+
+	if _, err := targetCtx.GenerateWithDraft(prompt, targetCtx,
+		llama.WithSpeculativeNgram(),
+		llama.WithMaxTokens(2),
+		llama.WithTemperature(0),
+	); err == nil {
+		t.Fatal("expected error when combining ngram mode with a draft context")
+	}
+}

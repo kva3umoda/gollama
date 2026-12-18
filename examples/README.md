@@ -195,7 +195,7 @@ over longer outputs).
 
 - `-target` - Path to target (main) model
 - `-draft` - Path to draft model
-- `-draft-tokens` - Number of draft tokens per iteration (default: 16)
+- `-draft-tokens` - Number of draft tokens per iteration (default: 5, range: 1-16)
 
 ### Embeddings (`./examples/embedding`)
 

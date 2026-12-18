@@ -414,7 +414,6 @@ var _ = Describe("Speculative Generation Errors", func() {
 		})
 
 		It("should handle decode failures during generation", Label("integration"), func() {
-			Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
 
 			var err error
 			targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))

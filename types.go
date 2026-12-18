@@ -65,12 +65,13 @@ type contextConfig struct {
 // generateConfig holds configuration for text generation
 type generateConfig struct {
 	// Basic generation
-	maxTokens   int
-	temperature float32
-	seed        int
-	stopWords   []string
-	draftTokens int
-	debug       bool
+	maxTokens        int
+	temperature      float32
+	seed             int
+	stopWords        []string
+	draftTokens      int
+	speculativeNgram bool
+	debug            bool
 
 	// Basic sampling parameters
 	topK      int
@@ -136,7 +137,7 @@ var defaultGenerateConfig = generateConfig{
 	maxTokens:   128,
 	temperature: 0.8,
 	seed:        -1,
-	draftTokens: 16,
+	draftTokens: DefaultDraftTokens,
 	debug:       false,
 
 	// Basic sampling parameters

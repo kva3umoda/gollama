@@ -660,8 +660,10 @@ func (c *Context) generateWithConfig(prompt string, config generateConfig, callb
 		stop_words_count:            stopWordsCount,
 		stop_tokens:                 cStopTokens,
 		stop_tokens_count:           stopTokensCount,
+		n_draft:                     C.int(config.draftTokens),
 		no_perf:                     C.bool(config.samplerNoPerf),
 		callback_handle:             callbackHandle,
+		enable_prefix_caching:       C.bool(c.config.prefixCaching),
 		ignore_eos:                  C.bool(config.ignoreEOS),
 		debug:                       C.bool(config.debug),
 	}
@@ -793,8 +795,10 @@ func (c *Context) generateWithTokensAndConfig(tokens []int32, config generateCon
 		stop_words_count:            stopWordsCount,
 		stop_tokens:                 cStopTokens,
 		stop_tokens_count:           stopTokensCount,
+		n_draft:                     C.int(config.draftTokens),
 		no_perf:                     C.bool(config.samplerNoPerf),
 		callback_handle:             callbackHandle,
+		enable_prefix_caching:       C.bool(c.config.prefixCaching),
 		ignore_eos:                  C.bool(config.ignoreEOS),
 		debug:                       C.bool(config.debug),
 	}
@@ -807,6 +811,9 @@ func (c *Context) generateWithTokensAndConfig(tokens []int32, config generateCon
 		C.int(0), // prefix_len - no prefix caching for this function
 		params,
 	)
+	// Token-based generation rewrites sequence 0 from position 0, so any
+	// previous prompt prefix tracked by the context is no longer valid.
+	C.llama_wrapper_clear_cached_tokens(c.contextPtr)
 
 	if cResult == nil {
 		return "", fmt.Errorf("generation with tokens failed: %s", C.GoString(C.llama_wrapper_last_error()))
@@ -818,22 +825,55 @@ func (c *Context) generateWithTokensAndConfig(tokens []int32, config generateCon
 	return result, nil
 }
 
+func validateDraftTokens(n int) error {
+	if n < MinDraftTokens || n > MaxDraftTokens {
+		return fmt.Errorf("invalid draft tokens: %d (must be between %d and %d)", n, MinDraftTokens, MaxDraftTokens)
+	}
+	return nil
+}
+
 // generateWithDraftAndConfig performs speculative generation
 func (c *Context) generateWithDraftAndConfig(prompt string, draft *Context, config generateConfig, callback func(string) bool) (string, error) {
+	if config.speculativeNgram {
+		if draft != nil {
+			return "", fmt.Errorf("speculative ngram mode cannot be combined with a draft context")
+		}
+	} else if draft == nil {
+		return "", fmt.Errorf("draft context cannot be nil")
+	}
+	if draft != nil && draft == c {
+		return "", fmt.Errorf("draft context must be different from target context")
+	}
+	if err := validateDraftTokens(config.draftTokens); err != nil {
+		return "", err
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.closed {
 		return "", fmt.Errorf("context is closed")
 	}
-
-	draft.mu.RLock()
-	if draft.closed {
-		draft.mu.RUnlock()
-		return "", fmt.Errorf("draft context is closed")
+	if c.model.isClosed() {
+		return "", fmt.Errorf("model is closed")
 	}
-	draftPtr := draft.contextPtr
-	draft.mu.RUnlock()
+
+	var draftPtr unsafe.Pointer
+	if draft != nil {
+		draft.mu.Lock()
+		defer draft.mu.Unlock()
+
+		if draft.closed {
+			return "", fmt.Errorf("draft context is closed")
+		}
+		if draft.model.isClosed() {
+			return "", fmt.Errorf("draft model is closed")
+		}
+		draftPtr = draft.contextPtr
+	}
+	if c.contextPtr == nil || (draft != nil && draftPtr == nil) {
+		return "", fmt.Errorf("context is closed")
+	}
 
 	// Convert prompt to C string
 	cPrompt := C.CString(prompt)
@@ -931,8 +971,11 @@ func (c *Context) generateWithDraftAndConfig(prompt string, draft *Context, conf
 		stop_words_count:            stopWordsCount,
 		stop_tokens:                 cStopTokens,
 		stop_tokens_count:           stopTokensCount,
+		n_draft:                     C.int(config.draftTokens),
+		speculative_ngram:           C.bool(config.speculativeNgram),
 		no_perf:                     C.bool(config.samplerNoPerf),
 		callback_handle:             callbackHandle,
+		enable_prefix_caching:       C.bool(c.config.prefixCaching),
 		ignore_eos:                  C.bool(config.ignoreEOS),
 		debug:                       C.bool(config.debug),
 	}

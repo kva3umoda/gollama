@@ -138,9 +138,10 @@ func WithStopWords(words ...string) GenerateOption {
 //
 // When using GenerateWithDraft, the draft model speculatively generates this
 // many tokens per iteration. Higher values increase potential speedup but
-// waste more work if predictions are rejected. Typical range: 4-32 tokens.
+// waste more work if predictions are rejected. Valid range: 1-16 tokens.
+// Values outside this range are rejected by GenerateWithDraft*.
 //
-// Default: 16
+// Default: 5
 //
 // Example:
 //
@@ -152,6 +153,31 @@ func WithStopWords(words ...string) GenerateOption {
 func WithDraftTokens(n int) GenerateOption {
 	return func(c *generateConfig) {
 		c.draftTokens = n
+	}
+}
+
+const (
+	// DefaultDraftTokens is the default number of speculative draft tokens per step.
+	DefaultDraftTokens = 5
+	// MinDraftTokens and MaxDraftTokens bound WithDraftTokens.
+	MinDraftTokens = 1
+	MaxDraftTokens = 16
+)
+
+// WithSpeculativeNgram enables self-speculative n-gram drafting without a
+// draft model. It is used with a nil draft context:
+//
+//	result, err := targetCtx.GenerateWithDraft(prompt, nil,
+//	    llama.WithSpeculativeNgram(),
+//	    llama.WithDraftTokens(5),
+//	)
+//
+// This mode costs no extra VRAM and helps when output repeats phrases from
+// the prompt or earlier output. Draft tokens are still verified by the target
+// model, so output quality is unchanged.
+func WithSpeculativeNgram() GenerateOption {
+	return func(c *generateConfig) {
+		c.speculativeNgram = true
 	}
 }
 

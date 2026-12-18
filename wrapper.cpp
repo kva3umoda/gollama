@@ -98,6 +98,13 @@ struct llama_wrapper_context_t {
     bool offload_kqv;              // Applied KQV offload setting
     bool no_perf;                  // Applied performance timing setting
     std::vector<int> cached_tokens;  // Cache for prefix matching optimisation
+
+    // Statistics from the most recent generation call (normal or speculative).
+    int spec_prompt_tokens = 0;
+    int spec_generated_tokens = 0;
+    int spec_drafted_tokens = 0;
+    int spec_accepted_tokens = 0;
+    int spec_draft_rounds = 0;
 };
 
 const char* llama_wrapper_last_error() {
@@ -461,6 +468,145 @@ static size_t partial_stop_suffix_len(const std::string & text, const llama_wrap
     return keep;
 }
 
+static void fill_sampling_params(
+        const llama_wrapper_generate_params & params,
+        const llama_model * model,
+        common_params_sampling & sampling_params) {
+    sampling_params.seed = params.seed;
+    sampling_params.temp = params.temperature;
+    sampling_params.top_k = params.top_k;
+    sampling_params.top_p = params.top_p;
+    sampling_params.min_p = params.min_p;
+    sampling_params.typ_p = params.typ_p;
+    sampling_params.top_n_sigma = params.top_n_sigma;
+    sampling_params.min_keep = params.min_keep;
+
+    sampling_params.penalty_last_n = params.penalty_last_n;
+    sampling_params.penalty_repeat = params.penalty_repeat;
+    sampling_params.penalty_freq = params.penalty_freq;
+    sampling_params.penalty_present = params.penalty_present;
+
+    sampling_params.dry_multiplier = params.dry_multiplier;
+    sampling_params.dry_base = params.dry_base;
+    sampling_params.dry_allowed_length = params.dry_allowed_length;
+    sampling_params.dry_penalty_last_n = params.dry_penalty_last_n;
+    sampling_params.dry_sequence_breakers.clear();
+    for (int i = 0; i < params.dry_sequence_breakers_count; i++) {
+        sampling_params.dry_sequence_breakers.push_back(std::string(params.dry_sequence_breakers[i]));
+    }
+
+    sampling_params.dynatemp_range = params.dynatemp_range;
+    sampling_params.dynatemp_exponent = params.dynatemp_exponent;
+
+    sampling_params.xtc_probability = params.xtc_probability;
+    sampling_params.xtc_threshold = params.xtc_threshold;
+
+    sampling_params.mirostat = params.mirostat;
+    sampling_params.mirostat_tau = params.mirostat_tau;
+    sampling_params.mirostat_eta = params.mirostat_eta;
+
+    sampling_params.n_prev = params.n_prev;
+    sampling_params.n_probs = params.n_probs;
+    sampling_params.ignore_eos = params.ignore_eos;
+    sampling_params.no_perf = params.no_perf;
+    sampling_params.backend_sampling = false;
+
+    if (params.ignore_eos && model != nullptr) {
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        for (llama_token id = 0; id < n_vocab; ++id) {
+            if (llama_vocab_is_eog(vocab, id)) {
+                sampling_params.logit_bias.push_back({id, -INFINITY});
+            }
+        }
+    }
+}
+
+// Accumulates generated tokens with the same stop/callback semantics for
+// regular and speculative generation.
+struct wrapper_output_state {
+    const llama_wrapper_generate_params & params;
+    llama_context * ctx;
+    const llama_vocab * vocab;
+    std::string result;
+    size_t emitted_len = 0;
+    int generated_tokens = 0;
+    bool stop_word_hit = false;
+    bool callback_stopped = false;
+
+    wrapper_output_state(const llama_wrapper_generate_params & params, llama_context * ctx)
+        : params(params), ctx(ctx), vocab(llama_model_get_vocab(llama_get_model(ctx))) {}
+
+    bool process_token(llama_token id) {
+        if (llama_vocab_is_eog(vocab, id) && !params.ignore_eos) {
+            if (params.debug) {
+                fprintf(stderr, "INFO: End of generation token encountered\n");
+            }
+            return false;
+        }
+
+        for (int j = 0; j < params.stop_tokens_count; j++) {
+            if (params.stop_tokens[j] == id) {
+                if (params.debug) {
+                    fprintf(stderr, "INFO: Stop token encountered\n");
+                }
+                return false;
+            }
+        }
+
+        std::string token_str = common_token_to_piece(ctx, id);
+        result += token_str;
+        generated_tokens++;
+
+        size_t stop_pos = find_stop_word_pos(result, params);
+        if (stop_pos != std::string::npos) {
+            if (params.debug) {
+                fprintf(stderr, "INFO: Stop word found, ending generation\n");
+            }
+            result.resize(stop_pos);
+            stop_word_hit = true;
+            if (params.callback_handle != 0) {
+                if (emitted_len > result.size()) {
+                    emitted_len = result.size();
+                }
+                if (result.size() > emitted_len) {
+                    std::string chunk = result.substr(emitted_len);
+                    emitted_len = result.size();
+                    if (!goTokenCallback(params.callback_handle, chunk.c_str())) {
+                        callback_stopped = true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (params.callback_handle != 0) {
+            size_t keep = partial_stop_suffix_len(result, params);
+            size_t emit_end = result.size() - keep;
+            if (emit_end > emitted_len) {
+                std::string chunk = result.substr(emitted_len, emit_end - emitted_len);
+                emitted_len = emit_end;
+                if (!goTokenCallback(params.callback_handle, chunk.c_str())) {
+                    if (params.debug) {
+                        fprintf(stderr, "INFO: Generation stopped by callback\n");
+                    }
+                    callback_stopped = true;
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    void flush_tail() {
+        if (params.callback_handle != 0 && !stop_word_hit && !callback_stopped && emitted_len < result.size()) {
+            std::string tail = result.substr(emitted_len);
+            goTokenCallback(params.callback_handle, tail.c_str());
+        }
+    }
+};
+
 char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tokens, int prefix_len, llama_wrapper_generate_params params) {
     if (!ctx || !tokens) {
         g_last_error = "Context and tokens cannot be null";
@@ -510,51 +656,7 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
 
         // Create sampling parameters - use the struct directly instead of calling a function
         common_params_sampling sampling_params;
-        // Basic sampling
-        sampling_params.seed = params.seed;
-        sampling_params.temp = params.temperature;
-        sampling_params.top_k = params.top_k;
-        sampling_params.top_p = params.top_p;
-        sampling_params.min_p = params.min_p;
-        sampling_params.typ_p = params.typ_p;
-        sampling_params.top_n_sigma = params.top_n_sigma;
-        sampling_params.min_keep = params.min_keep;
-
-        // Repetition penalties
-        sampling_params.penalty_last_n = params.penalty_last_n;
-        sampling_params.penalty_repeat = params.penalty_repeat;
-        sampling_params.penalty_freq = params.penalty_freq;
-        sampling_params.penalty_present = params.penalty_present;
-
-        // DRY sampling
-        sampling_params.dry_multiplier = params.dry_multiplier;
-        sampling_params.dry_base = params.dry_base;
-        sampling_params.dry_allowed_length = params.dry_allowed_length;
-        sampling_params.dry_penalty_last_n = params.dry_penalty_last_n;
-        // Convert dry_sequence_breakers from C array to std::vector
-        sampling_params.dry_sequence_breakers.clear();
-        for (int i = 0; i < params.dry_sequence_breakers_count; i++) {
-            sampling_params.dry_sequence_breakers.push_back(std::string(params.dry_sequence_breakers[i]));
-        }
-
-        // Dynamic temperature
-        sampling_params.dynatemp_range = params.dynatemp_range;
-        sampling_params.dynatemp_exponent = params.dynatemp_exponent;
-
-        // XTC sampling
-        sampling_params.xtc_probability = params.xtc_probability;
-        sampling_params.xtc_threshold = params.xtc_threshold;
-
-        // Mirostat sampling
-        sampling_params.mirostat = params.mirostat;
-        sampling_params.mirostat_tau = params.mirostat_tau;
-        sampling_params.mirostat_eta = params.mirostat_eta;
-
-        // Other parameters
-        sampling_params.n_prev = params.n_prev;
-        sampling_params.n_probs = params.n_probs;
-        sampling_params.ignore_eos = params.ignore_eos;
-        sampling_params.no_perf = params.no_perf;
+        fill_sampling_params(params, wrapper->model, sampling_params);
 
         // Initialise sampler
         common_sampler* sampler = common_sampler_init(wrapper->model, sampling_params);
@@ -633,12 +735,8 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
         }
         // If n_tokens == 0, nothing to decode
 
-        // Generation loop - follows simple.cpp pattern
-        std::string result;
-        size_t emitted_len = 0;
-        bool stop_word_hit = false;
-        bool callback_stopped = false;
-        int n_decode = 0;
+        // Generation loop
+        wrapper_output_state output(params, wrapper->ctx);
 
         if (params.debug) {
             fprintf(stderr, "DEBUG: Starting generation loop, n_predict=%d, n_past=%d\n", n_predict, n_past);
@@ -657,25 +755,7 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
                 fprintf(stderr, "DEBUG: Sampled token: %d\n", new_token_id);
             }
 
-            // Check for EOS
-            if (llama_vocab_is_eog(llama_model_get_vocab(wrapper->model), new_token_id)) {
-                if (params.debug) {
-                    fprintf(stderr, "INFO: End of generation token encountered\n");
-                }
-                break;
-            }
-
-            bool is_stop_token = false;
-            for (int j = 0; j < params.stop_tokens_count; j++) {
-                if (params.stop_tokens[j] == new_token_id) {
-                    is_stop_token = true;
-                    break;
-                }
-            }
-            if (is_stop_token) {
-                if (params.debug) {
-                    fprintf(stderr, "INFO: Stop token encountered\n");
-                }
+            if (!output.process_token(new_token_id)) {
                 break;
             }
 
@@ -683,77 +763,11 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
                 fprintf(stderr, "DEBUG: About to convert token to text\n");
             }
 
-            // Convert token to text
-            std::string token_str = common_token_to_piece(wrapper->ctx, new_token_id);
-
-            if (params.debug && n_gen == 0) {
-                fprintf(stderr, "DEBUG: Token text: '%s'\n", token_str.c_str());
-            }
-
-            result += token_str;
-
-            // Check stop words and trim the stop sequence from output
-            size_t stop_pos = find_stop_word_pos(result, params);
-            if (stop_pos != std::string::npos) {
-                if (params.debug) {
-                    fprintf(stderr, "INFO: Stop word found, ending generation\n");
-                }
-                result.resize(stop_pos);
-                stop_word_hit = true;
-                if (params.callback_handle != 0) {
-                    if (emitted_len > result.size()) {
-                        emitted_len = result.size();
-                    }
-                    if (result.size() > emitted_len) {
-                        std::string chunk = result.substr(emitted_len);
-                        emitted_len = result.size();
-                        if (!goTokenCallback(params.callback_handle, chunk.c_str())) {
-                            callback_stopped = true;
-                        }
-                    }
-                }
-                goto generation_done;
-            }
-
-            // Call callback if provided, holding back a partial stop-word suffix
-            if (params.callback_handle != 0) {
-                size_t keep = partial_stop_suffix_len(result, params);
-                size_t emit_end = result.size() - keep;
-                if (emit_end > emitted_len) {
-                    std::string chunk = result.substr(emitted_len, emit_end - emitted_len);
-                    emitted_len = emit_end;
-                    if (!goTokenCallback(params.callback_handle, chunk.c_str())) {
-                        if (params.debug) {
-                            fprintf(stderr, "INFO: Generation stopped by callback\n");
-                        }
-                        callback_stopped = true;
-                        break;
-                    }
-                }
-            }
-
-            if (params.debug && n_gen == 0) {
-                // Query actual cache state before decode
-                int cache_pos = llama_memory_seq_pos_max(llama_get_memory(wrapper->ctx), 0);
-                fprintf(stderr, "DEBUG: About to decode token, n_past=%d, cache_pos_max=%d\n", n_past, cache_pos);
-            }
-
             // Decode the sampled token to get logits for next iteration
-            // Allocate enough space for the batch (minimum 512 tokens as per llama.cpp examples)
             llama_batch gen_batch = llama_batch_init(512, 0, 1);
             mt_batch_clear(gen_batch);
             mt_batch_add(gen_batch, new_token_id, n_past, { 0 }, true);
-
-            if (params.debug && n_gen == 0) {
-                fprintf(stderr, "DEBUG: Batch token=%d, pos=%d, n_tokens=%d\n", new_token_id, n_past, gen_batch.n_tokens);
-            }
-
-            // Increment position for next iteration
             n_past++;
-
-            if (params.debug && n_gen == 0) {
-                fprintf(stderr, "DEBUG: Batch prepared, calling llama_decode\n");
-            }
 
             if (llama_decode(wrapper->ctx, gen_batch) != 0) {
                 if (params.debug) {
@@ -763,32 +777,23 @@ char* llama_wrapper_generate_with_tokens(void* ctx, const int* tokens, int n_tok
                 break;
             }
 
-            if (params.debug && n_gen == 0) {
-                fprintf(stderr, "DEBUG: Decode succeeded, freeing batch\n");
-            }
-
             llama_batch_free(gen_batch);
-            n_decode += 1;
-
-            if (params.debug && n_gen == 0) {
-                fprintf(stderr, "DEBUG: First iteration complete\n");
-            }
         }
 
-        // Flush any text held back for partial stop-word matching
-        if (params.callback_handle != 0 && !stop_word_hit && !callback_stopped && emitted_len < result.size()) {
-            std::string tail = result.substr(emitted_len);
-            goTokenCallback(params.callback_handle, tail.c_str());
-        }
-
-generation_done:
+        output.flush_tail();
         common_sampler_free(sampler);
 
+        wrapper->spec_prompt_tokens = n_tokens;
+        wrapper->spec_generated_tokens = output.generated_tokens;
+        wrapper->spec_drafted_tokens = 0;
+        wrapper->spec_accepted_tokens = 0;
+        wrapper->spec_draft_rounds = 0;
+
         // Return allocated string (caller must free)
-        char* c_result = (char*)malloc(result.length() + 1);
+        char* c_result = (char*)malloc(output.result.length() + 1);
         if (c_result) {
-            memcpy(c_result, result.c_str(), result.length());
-            c_result[result.length()] = '\0';
+            memcpy(c_result, output.result.c_str(), output.result.length());
+            c_result[output.result.length()] = '\0';
         } else {
             g_last_error = "Failed to allocate memory for result";
         }
@@ -826,15 +831,21 @@ char* llama_wrapper_generate(void* ctx, llama_wrapper_generate_params params) {
             ? findCommonPrefix(wrapper->cached_tokens, tokens_int)
             : 0;
 
-        // Update cache to new token sequence (only if prefix caching enabled)
-        if (params.enable_prefix_caching) {
-            wrapper->cached_tokens = tokens_int;
-        } else {
-            wrapper->cached_tokens.clear();  // Ensure cache is empty when disabled
-        }
-
         // Call token-based generation with prefix caching
-        return llama_wrapper_generate_with_tokens(ctx, tokens_int.data(), tokens_int.size(), prefix_len, params);
+        char* result = llama_wrapper_generate_with_tokens(ctx, tokens_int.data(), tokens_int.size(), prefix_len, params);
+
+        // Update cache only after a successful call so that a failed prompt decode
+        // cannot leave a stale prefix for the next generation.
+        if (result != nullptr) {
+            if (params.enable_prefix_caching) {
+                wrapper->cached_tokens = tokens_int;
+            } else {
+                wrapper->cached_tokens.clear();
+            }
+        } else {
+            wrapper->cached_tokens.clear();
+        }
+        return result;
 
     } catch (const std::exception& e) {
         g_last_error = "Exception during generation: " + std::string(e.what());
@@ -843,18 +854,342 @@ char* llama_wrapper_generate(void* ctx, llama_wrapper_generate_params params) {
 }
 
 char* llama_wrapper_generate_draft_with_tokens(void* ctx_target, void* ctx_draft, const int* tokens, int n_tokens, int target_prefix_len, int draft_prefix_len, llama_wrapper_generate_params params) {
-    (void) ctx_target; (void) ctx_draft; (void) tokens; (void) n_tokens;
-    (void) target_prefix_len; (void) draft_prefix_len; (void) params;
-    // b10819: speculative API изменился (common_speculative_init/params/gen_draft);
-    // спекулятивная генерация не используется проектом — стаб с ошибкой.
-    g_last_error = "speculative generation is not supported by this build";
-    return nullptr;
+    if (!ctx_target) {
+        g_last_error = "Target context cannot be null";
+        return nullptr;
+    }
+    if (!ctx_draft && !params.speculative_ngram) {
+        g_last_error = "Target and draft contexts cannot be null";
+        return nullptr;
+    }
+    if (ctx_draft && params.speculative_ngram) {
+        g_last_error = "speculative ngram mode cannot be combined with a draft context";
+        return nullptr;
+    }
+    if (!tokens || n_tokens <= 0) {
+        g_last_error = "Token array is empty";
+        return nullptr;
+    }
+
+    auto wrapper_tgt = static_cast<llama_wrapper_context_t*>(ctx_target);
+    auto wrapper_dft = static_cast<llama_wrapper_context_t*>(ctx_draft);
+    const bool has_draft = wrapper_dft != nullptr;
+
+    auto fail = [&](const std::string & message) -> char* {
+        // KV state is not guaranteed to match the old cached prefix after a failure.
+        wrapper_tgt->cached_tokens.clear();
+        if (wrapper_dft) {
+            wrapper_dft->cached_tokens.clear();
+        }
+        g_last_error = message;
+        return nullptr;
+    };
+
+    if (has_draft && (wrapper_tgt == wrapper_dft || wrapper_tgt->ctx == wrapper_dft->ctx)) {
+        return fail("Target and draft contexts must be distinct");
+    }
+    if (params.max_tokens < 0) {
+        return fail("Invalid max_tokens value (must be >= 0)");
+    }
+    if (params.n_draft <= 0 || params.n_draft > 16) {
+        return fail("invalid draft tokens: " + std::to_string(params.n_draft) + " (must be between 1 and 16)");
+    }
+
+    try {
+        if (!params.enable_prefix_caching) {
+            target_prefix_len = 0;
+            draft_prefix_len = 0;
+        }
+        target_prefix_len = std::max(0, std::min(target_prefix_len, n_tokens));
+        draft_prefix_len = std::max(0, std::min(draft_prefix_len, n_tokens));
+
+        const int n_predict = params.max_tokens > 0 ? params.max_tokens : 128;
+        const int n_ctx_tgt = llama_n_ctx(wrapper_tgt->ctx);
+        const int n_batch_tgt = std::max(1, (int) llama_n_batch(wrapper_tgt->ctx));
+        const int n_ctx_dft = has_draft ? llama_n_ctx(wrapper_dft->ctx) : n_ctx_tgt;
+        const int n_batch_dft = has_draft ? std::max(1, (int) llama_n_batch(wrapper_dft->ctx)) : n_batch_tgt;
+
+        if (n_ctx_tgt <= 0) {
+            return fail("Invalid context size");
+        }
+        if (has_draft && n_ctx_dft <= 0) {
+            return fail("Invalid draft context size");
+        }
+
+        const int tokens_needed = n_tokens + n_predict;
+        if (tokens_needed > n_ctx_tgt) {
+            char err_msg[256];
+            snprintf(err_msg, sizeof(err_msg),
+                    "Prompt too long for context size: need %d tokens (%d prompt + %d generation) but context is only %d tokens",
+                    tokens_needed, n_tokens, n_predict, n_ctx_tgt);
+            return fail(err_msg);
+        }
+        if (n_tokens >= n_ctx_tgt - 1) {
+            return fail("Prompt too long for context size (need at least 1 token for generation)");
+        }
+        if (has_draft && tokens_needed > n_ctx_dft) {
+            char err_msg[256];
+            snprintf(err_msg, sizeof(err_msg),
+                    "Draft context too small: need %d tokens (%d prompt + %d generation) but draft context is only %d tokens",
+                    tokens_needed, n_tokens, n_predict, n_ctx_dft);
+            return fail(err_msg);
+        }
+
+        common_params_speculative spec_params;
+        uint32_t n_seq = 1;
+        if (has_draft) {
+            if (!common_speculative_are_compatible(wrapper_tgt->model, wrapper_dft->model)) {
+                return fail("Failed to initialize speculative sampling: target and draft models have incompatible vocabularies");
+            }
+            spec_params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+            spec_params.draft.ctx_tgt = wrapper_tgt->ctx;
+            spec_params.draft.ctx_dft = wrapper_dft->ctx;
+            spec_params.draft.n_max = params.n_draft;
+            spec_params.draft.n_min = 0;
+            spec_params.draft.probabilistic = false;
+            n_seq = std::max<uint32_t>(1, llama_n_seq_max(wrapper_dft->ctx));
+        } else {
+            spec_params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
+            spec_params.ngram_simple.size_n = 12;
+            spec_params.ngram_simple.size_m = std::max<uint16_t>(12, (uint16_t) params.n_draft);
+            spec_params.ngram_simple.min_hits = 1;
+            n_seq = std::max<uint32_t>(1, llama_n_seq_max(wrapper_tgt->ctx));
+        }
+
+        common_speculative_ptr spec;
+        try {
+            spec.reset(common_speculative_init(spec_params, n_seq));
+        } catch (const std::exception & e) {
+            return fail("Failed to initialize speculative sampling: " + std::string(e.what()));
+        }
+        if (!spec) {
+            return fail("Failed to initialize speculative sampling");
+        }
+
+        common_params_sampling sampling_params;
+        fill_sampling_params(params, wrapper_tgt->model, sampling_params);
+        common_sampler_ptr sampler(common_sampler_init(wrapper_tgt->model, sampling_params));
+        if (!sampler) {
+            return fail("Failed to initialise sampler");
+        }
+
+        const std::vector<llama_token> prompt_tokens(tokens, tokens + n_tokens);
+        const int n_prompt_keep = n_tokens - 1;
+        const int t_reuse = std::min(target_prefix_len, n_prompt_keep);
+        const int d_reuse = std::min(draft_prefix_len, n_prompt_keep);
+
+        llama_memory_t mem_tgt = llama_get_memory(wrapper_tgt->ctx);
+        llama_memory_t mem_dft = has_draft ? llama_get_memory(wrapper_dft->ctx) : nullptr;
+
+        if (!llama_memory_seq_rm(mem_tgt, 0, t_reuse, -1)) {
+            return fail("Failed to clear target KV cache for speculative decoding");
+        }
+        if (has_draft && !llama_memory_seq_rm(mem_dft, 0, d_reuse, -1)) {
+            return fail("Failed to clear draft KV cache for speculative decoding");
+        }
+
+        common_batch batch_tgt(wrapper_tgt->ctx);
+        std::unique_ptr<common_batch> batch_dft;
+        if (has_draft) {
+            batch_dft = std::make_unique<common_batch>(wrapper_dft->ctx);
+        }
+
+        // Prefill the target context up to (but not including) the last prompt token.
+        for (int start = t_reuse; start < n_prompt_keep; ) {
+            const int chunk = std::min(n_batch_tgt, n_prompt_keep - start);
+            batch_tgt.clear();
+            for (int i = 0; i < chunk; ++i) {
+                batch_tgt.add(prompt_tokens[start + i], start + i, 0, false);
+            }
+            if (llama_process(wrapper_tgt->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+                return fail("Failed to decode prompt");
+            }
+            start += chunk;
+        }
+
+        // Bring the draft context KV cache to the same prompt prefix.
+        if (has_draft) {
+            for (int start = d_reuse; start < n_prompt_keep; ) {
+                const int chunk = std::min(n_batch_dft, n_prompt_keep - start);
+                batch_dft->clear();
+                for (int i = 0; i < chunk; ++i) {
+                    batch_dft->add(prompt_tokens[start + i], start + i, 0, false);
+                }
+                if (!common_speculative_process(spec.get(), *batch_dft)) {
+                    return fail("Failed to process prompt for draft model");
+                }
+                start += chunk;
+            }
+        }
+
+        llama_tokens prompt_tgt(prompt_tokens.begin(), prompt_tokens.end() - 1);
+        prompt_tgt.reserve(n_ctx_tgt);
+        common_speculative_begin(spec.get(), 0, prompt_tgt);
+
+        wrapper_tgt->spec_prompt_tokens = n_tokens;
+        wrapper_tgt->spec_generated_tokens = 0;
+        wrapper_tgt->spec_drafted_tokens = 0;
+        wrapper_tgt->spec_accepted_tokens = 0;
+        wrapper_tgt->spec_draft_rounds = 0;
+
+        wrapper_output_state output(params, wrapper_tgt->ctx);
+
+        int n_past = n_prompt_keep;
+        llama_token id_last = prompt_tokens.back();
+        std::vector<llama_token> draft;
+        common_batch batch_verify(wrapper_tgt->ctx);
+
+        int n_generated = 0;
+        int n_drafted = 0;
+        int n_accepted = 0;
+        int n_rounds = 0;
+
+        while (true) {
+            const int remaining = n_predict - n_generated;
+            if (remaining <= 0) {
+                break;
+            }
+
+            int n_draft_max = params.n_draft;
+            n_draft_max = std::min(n_draft_max, remaining - 1);
+            n_draft_max = std::min(n_draft_max, n_batch_tgt - 1);
+            n_draft_max = std::min(n_draft_max, n_batch_dft - 1);
+            n_draft_max = std::min(n_draft_max, n_ctx_tgt - n_past - 1);
+            n_draft_max = std::min(n_draft_max, n_ctx_dft - n_past - 1);
+            if (n_draft_max < 1) {
+                n_draft_max = 0;
+            }
+
+            draft.clear();
+            if (n_draft_max > 0) {
+                auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+                dp = common_speculative_draft_params{};
+                dp.drafting = true;
+                dp.n_max = n_draft_max;
+                dp.pos0 = n_past;
+                dp.id_last = id_last;
+                dp.prompt = &prompt_tgt;
+                dp.result = &draft;
+                common_speculative_draft(spec.get());
+                if ((int) draft.size() > n_draft_max) {
+                    draft.resize(n_draft_max);
+                }
+            }
+
+            // Drop tokens produced by drafting from the draft KV cache; the verify
+            // batch writes id_last and all draft tokens back at the same positions.
+            if (has_draft && !llama_memory_seq_rm(mem_dft, 0, n_past, -1)) {
+                return fail("Failed to reset draft KV cache before verification");
+            }
+
+            batch_verify.clear();
+            batch_verify.add(id_last, n_past, 0, true);
+            for (size_t i = 0; i < draft.size(); ++i) {
+                batch_verify.add(draft[i], n_past + 1 + (llama_pos) i, 0, true);
+            }
+
+            if (llama_process(wrapper_tgt->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_verify.get()) != 0) {
+                return fail("Failed to decode target batch during speculative generation");
+            }
+            if (!common_speculative_process(spec.get(), batch_verify)) {
+                return fail("Failed to process speculative batch");
+            }
+
+            std::vector<llama_token> ids = common_sampler_sample_and_accept_n(sampler.get(), wrapper_tgt->ctx, draft);
+            if (ids.empty()) {
+                return fail("Failed to sample target token during speculative generation");
+            }
+
+            const size_t n_draft = draft.size();
+            const size_t n_accept = ids.size() - 1;
+            if (n_draft > 0) {
+                n_rounds++;
+                n_drafted += (int) n_draft;
+            }
+            n_accepted += (int) n_accept;
+            common_speculative_accept(spec.get(), 0, (uint16_t) n_accept);
+
+            const int new_n_past = n_past + (int) ids.size();
+            if (!llama_memory_seq_rm(mem_tgt, 0, new_n_past, -1)) {
+                return fail("Failed to roll back target KV cache after speculative batch");
+            }
+            if (has_draft && !llama_memory_seq_rm(mem_dft, 0, new_n_past, -1)) {
+                return fail("Failed to roll back draft KV cache after speculative batch");
+            }
+
+            prompt_tgt.push_back(id_last);
+            for (size_t i = 0; i < n_accept; ++i) {
+                prompt_tgt.push_back(ids[i]);
+            }
+            id_last = ids.back();
+            n_past = new_n_past;
+
+            bool stopped = false;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (n_generated >= n_predict) {
+                    stopped = true;
+                    break;
+                }
+                n_generated++;
+                if (!output.process_token(ids[i])) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (stopped) {
+                break;
+            }
+        }
+
+        output.flush_tail();
+
+        char* c_result = (char*)malloc(output.result.length() + 1);
+        if (!c_result) {
+            return fail("Failed to allocate memory for result");
+        }
+        memcpy(c_result, output.result.c_str(), output.result.length());
+        c_result[output.result.length()] = '\0';
+
+        wrapper_tgt->spec_generated_tokens = output.generated_tokens;
+        wrapper_tgt->spec_drafted_tokens = n_drafted;
+        wrapper_tgt->spec_accepted_tokens = n_accepted;
+        wrapper_tgt->spec_draft_rounds = n_rounds;
+
+        if (params.enable_prefix_caching) {
+            wrapper_tgt->cached_tokens.assign(tokens, tokens + n_tokens);
+            if (wrapper_dft) {
+                wrapper_dft->cached_tokens.assign(tokens, tokens + n_tokens);
+            }
+        } else {
+            wrapper_tgt->cached_tokens.clear();
+            if (wrapper_dft) {
+                wrapper_dft->cached_tokens.clear();
+            }
+        }
+
+        return c_result;
+
+    } catch (const std::exception& e) {
+        return fail("Exception during speculative generation: " + std::string(e.what()));
+    }
 }
 
 // Simple wrapper that tokenises the prompt and handles prefix caching automatically for both models
 char* llama_wrapper_generate_draft(void* ctx_target, void* ctx_draft, llama_wrapper_generate_params params) {
-    if (!ctx_target || !ctx_draft) {
+    if (!ctx_target) {
+        g_last_error = "Target context cannot be null";
+        return nullptr;
+    }
+    if (!ctx_draft && !params.speculative_ngram) {
         g_last_error = "Target and draft contexts cannot be null";
+        return nullptr;
+    }
+    if (ctx_draft && params.speculative_ngram) {
+        g_last_error = "speculative ngram mode cannot be combined with a draft context";
+        return nullptr;
+    }
+    if (!params.prompt) {
+        g_last_error = "Prompt cannot be null";
         return nullptr;
     }
 
@@ -862,7 +1197,7 @@ char* llama_wrapper_generate_draft(void* ctx_target, void* ctx_draft, llama_wrap
     auto wrapper_dft = static_cast<llama_wrapper_context_t*>(ctx_draft);
 
     try {
-        // Tokenise the prompt
+        // Tokenise the prompt once on the target vocabulary.
         std::vector<llama_token> prompt_tokens = common_tokenize(wrapper_tgt->ctx, params.prompt, true, true);
 
         if (prompt_tokens.empty()) {
@@ -877,17 +1212,11 @@ char* llama_wrapper_generate_draft(void* ctx_target, void* ctx_draft, llama_wrap
         int target_prefix_len = params.enable_prefix_caching
             ? findCommonPrefix(wrapper_tgt->cached_tokens, tokens_int)
             : 0;
-        int draft_prefix_len = params.enable_prefix_caching
-            ? findCommonPrefix(wrapper_dft->cached_tokens, tokens_int)
-            : 0;
-
-        // Update both caches to new token sequence (only if prefix caching enabled)
-        if (params.enable_prefix_caching) {
-            wrapper_tgt->cached_tokens = tokens_int;
-            wrapper_dft->cached_tokens = tokens_int;
-        } else {
-            wrapper_tgt->cached_tokens.clear();  // Ensure cache is empty when disabled
-            wrapper_dft->cached_tokens.clear();
+        int draft_prefix_len = 0;
+        if (wrapper_dft != nullptr) {
+            draft_prefix_len = params.enable_prefix_caching
+                ? findCommonPrefix(wrapper_dft->cached_tokens, tokens_int)
+                : 0;
         }
 
         // Call token-based speculative generation with prefix caching
@@ -1170,6 +1499,32 @@ int llama_wrapper_get_cached_token_count(void* ctx) {
 
     auto wrapper = static_cast<llama_wrapper_context_t*>(ctx);
     return static_cast<int>(wrapper->cached_tokens.size());
+}
+
+void llama_wrapper_clear_cached_tokens(void* ctx) {
+    if (!ctx) {
+        return;
+    }
+
+    auto wrapper = static_cast<llama_wrapper_context_t*>(ctx);
+    wrapper->cached_tokens.clear();
+}
+
+void llama_wrapper_get_last_spec_stats(void* ctx, llama_wrapper_spec_stats* stats) {
+    if (!stats) {
+        return;
+    }
+    memset(stats, 0, sizeof(*stats));
+    if (!ctx) {
+        return;
+    }
+
+    auto wrapper = static_cast<llama_wrapper_context_t*>(ctx);
+    stats->prompt_tokens = wrapper->spec_prompt_tokens;
+    stats->generated_tokens = wrapper->spec_generated_tokens;
+    stats->drafted_tokens = wrapper->spec_drafted_tokens;
+    stats->accepted_tokens = wrapper->spec_accepted_tokens;
+    stats->draft_rounds = wrapper->spec_draft_rounds;
 }
 
 // Get the chat template from model metadata

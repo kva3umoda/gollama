@@ -46,6 +46,49 @@ type RuntimeInfo struct {
 	NoPerf          bool   // Whether context performance timings are disabled
 }
 
+// SpeculativeStats contains counters from the most recent generation call on
+// a context. For plain Generate the draft counters are zero; for
+// GenerateWithDraft* they describe the speculative draft rounds.
+type SpeculativeStats struct {
+	PromptTokens    int // Prompt tokens processed by the target model
+	GeneratedTokens int // Target tokens produced during the call
+	DraftedTokens   int // Draft tokens proposed by the draft model
+	AcceptedTokens  int // Draft tokens accepted by the target model
+	DraftRounds     int // Draft rounds that proposed at least one token
+}
+
+// AcceptanceRate returns AcceptedTokens / DraftedTokens, or 0 when no tokens
+// were drafted.
+func (s SpeculativeStats) AcceptanceRate() float64 {
+	if s.DraftedTokens <= 0 {
+		return 0
+	}
+	return float64(s.AcceptedTokens) / float64(s.DraftedTokens)
+}
+
+// SpeculativeStats returns counters from the most recent generation call on
+// this context (Generate, GenerateWithDraft or GenerateStream variants).
+// Contexts that have not generated anything return zero counters.
+func (c *Context) SpeculativeStats() (SpeculativeStats, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.closed {
+		return SpeculativeStats{}, fmt.Errorf("context is closed")
+	}
+
+	var cStats C.llama_wrapper_spec_stats
+	C.llama_wrapper_get_last_spec_stats(c.contextPtr, &cStats)
+
+	return SpeculativeStats{
+		PromptTokens:    int(cStats.prompt_tokens),
+		GeneratedTokens: int(cStats.generated_tokens),
+		DraftedTokens:   int(cStats.drafted_tokens),
+		AcceptedTokens:  int(cStats.accepted_tokens),
+		DraftRounds:     int(cStats.draft_rounds),
+	}, nil
+}
+
 // ModelStats contains comprehensive model statistics and metadata.
 //
 // This includes GPU information, model metadata from GGUF, and runtime

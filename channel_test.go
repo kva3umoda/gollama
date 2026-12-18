@@ -727,7 +727,6 @@ var _ = Describe("Model.GenerateWithDraftChannel", func() {
 		if modelPath == "" {
 			Skip("TEST_CHAT_MODEL not set - skipping integration test")
 		}
-		Skip("speculative generation is stubbed in wrapper.cpp since the llama.cpp b10819 port")
 
 		var err error
 		targetModel, err = llama.LoadModel(modelPath, llama.WithGPULayers(-1))
@@ -903,11 +902,11 @@ var _ = Describe("Model.GenerateWithDraftChannel", func() {
 			Expect(result.String()).NotTo(BeEmpty())
 		})
 
-		It("should work with draft_tokens=32", Label("integration", "channel", "speculative"), func() {
+		It("should work with draft_tokens=16", Label("integration", "channel", "speculative"), func() {
 			bgCtx := context.Background()
 			tokenCh, errCh := targetCtx.GenerateWithDraftChannel(bgCtx, testPrompt, draftCtx,
 				llama.WithMaxTokens(50),
-				llama.WithDraftTokens(32))
+				llama.WithDraftTokens(16))
 
 			var result strings.Builder
 			var err error
